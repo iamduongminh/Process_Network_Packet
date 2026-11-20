@@ -1,14 +1,23 @@
 import pyspark.sql.functions as F
 
 PRIVATE_IP_REGEX = r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)"
+LOOPBACK_IP_REGEX = r"^(127\.|::1$)"
+MULTICAST_IP_REGEX = r"^(22[4-9]\.|23[0-9]\.|255\.255\.255\.255|ff[0-9a-fA-F]{2}:)"
+
 
 def build_dimensions(df_silver):
+    # 1. dim_time: Mở rộng phân cấp lịch đầy đủ cho BI Slicer
     dim_time = (
         df_silver
         .select(F.date_trunc("minute", F.col("event_time")).alias("time_key"))
         .filter(F.col("time_key").isNotNull())
         .distinct()
+        .withColumn("time_id", F.date_format("time_key", "yyyyMMddHHmm"))
         .withColumn("date", F.to_date("time_key"))
+        .withColumn("year", F.year("time_key"))
+        .withColumn("month", F.month("time_key"))
+        .withColumn("month_name", F.date_format("time_key", "MMMM"))
+        .withColumn("day_of_month", F.dayofmonth("time_key"))
         .withColumn("hour", F.hour("time_key"))
         .withColumn("minute", F.minute("time_key"))
         .withColumn("day_of_week", F.date_format("time_key", "EEEE"))
@@ -16,14 +25,38 @@ def build_dimensions(df_silver):
         .withColumn("hour_bucket", F.format_string("%02d:00 - %02d:59", F.hour("time_key"), F.hour("time_key")))
     )
 
+    # 2. dim_host: Phân vùng IP & Subnet (Role-playing dimension cho orig_h và resp_h)
+    hosts_union = (
+        df_silver.select(F.col("orig_h").alias("ip_address"))
+        .union(df_silver.select(F.col("resp_h").alias("ip_address")))
+        .filter(F.col("ip_address").isNotNull())
+        .distinct()
+    )
+    dim_host = (
+        hosts_union
+        .withColumn("ip_version", F.when(F.col("ip_address").contains(":"), "IPv6").otherwise("IPv4"))
+        .withColumn("network_zone",
+            F.when(F.col("ip_address").rlike(LOOPBACK_IP_REGEX), "Loopback")
+             .when(F.col("ip_address").rlike(MULTICAST_IP_REGEX), "Multicast / Broadcast")
+             .when(F.col("ip_address").rlike(PRIVATE_IP_REGEX) | F.col("ip_address").startswith("fe80:"), "Internal Private")
+             .otherwise("External Public")
+        )
+        .withColumn("subnet_24",
+            F.when(F.col("ip_address").contains(":"), F.lit("IPv6_Subnet"))
+             .otherwise(F.concat(F.regexp_extract(F.col("ip_address"), r"^(\d+\.\d+\.\d+)\.\d+$", 1), F.lit(".0/24")))
+        )
+    )
+
+    # 3. dim_port: Khóa đơn port_proto_key phân biệt chuẩn TCP/443 (HTTPS) và UDP/443 (QUIC)
     ports_union = (
-        df_silver.select(F.col("orig_p").alias("port"))
-        .union(df_silver.select(F.col("resp_p").alias("port")))
-        .filter(F.col("port").isNotNull())
+        df_silver.select(F.col("orig_p").alias("port"), "proto")
+        .union(df_silver.select(F.col("resp_p").alias("port"), "proto"))
+        .filter(F.col("port").isNotNull() & F.col("proto").isNotNull())
         .distinct()
     )
     dim_port = (
         ports_union
+        .withColumn("port_proto_key", F.concat_ws("_", F.col("port"), F.col("proto")))
         .withColumn("port_category",
             F.when(F.col("port") <= 1023, "Well-Known (0-1023)")
              .when(F.col("port") <= 49151, "Registered (1024-49151)")
@@ -31,36 +64,76 @@ def build_dimensions(df_silver):
         )
         .withColumn("common_service",
             F.when(F.col("port") == 53, "DNS")
-             .when(F.col("port") == 80, "HTTP")
-             .when(F.col("port") == 443, "HTTPS / QUIC")
+             .when((F.col("port") == 80) & (F.col("proto") == "tcp"), "HTTP")
+             .when((F.col("port") == 443) & (F.col("proto") == "tcp"), "HTTPS")
+             .when((F.col("port") == 443) & (F.col("proto") == "udp"), "QUIC (HTTP/3)")
+             .when(F.col("port") == 8443, "HTTPS-Alt")
              .when(F.col("port") == 445, "SMB")
              .when(F.col("port") == 88, "Kerberos")
              .when(F.col("port") == 22, "SSH")
              .when(F.col("port") == 3389, "RDP")
-             .otherwise("Other")
+             .when(F.col("port").isin(5353, 5355, 1900), "Local Discovery (mDNS/LLMNR/SSDP)")
+             .when(F.col("port") >= 49152, "Ephemeral / Client Port")
+             .otherwise("Registered / Custom Service")
         )
+        .select("port_proto_key", "port", "proto", "port_category", "common_service")
+        .orderBy("port", "proto")
     )
 
+    # 4. dim_protocol: Khóa đơn protocol_key tích hợp trực tiếp phân tầng OSI (giữ Star Schema 1 cấp)
     dim_protocol = (
         df_silver
         .select("proto", "service")
         .distinct()
+        .withColumn("protocol_key", F.concat_ws("_", F.col("proto"), F.col("service")))
         .withColumn("is_encrypted", F.col("service").isin("ssl", "tls", "ssh", "quic"))
         .withColumn("osi_layer",
             F.when(F.col("service") != "unknown", "Application (L7)")
              .when(F.col("proto").isin("tcp", "udp"), "Transport (L4)")
              .otherwise("Network (L3)")
         )
+        .withColumn("layer_order",
+            F.when(F.col("service") != "unknown", 7)
+             .when(F.col("proto").isin("tcp", "udp"), 4)
+             .otherwise(3)
+        )
+        .withColumn("layer_description",
+            F.when(F.col("service") != "unknown", "Application Layer protocols (HTTP, DNS, TLS, SMB, Kerberos...)")
+             .when(F.col("proto").isin("tcp", "udp"), "End-to-end transport protocols (TCP, UDP)")
+             .otherwise("Network / Control protocols (ICMP, ARP, IGMP...)")
+        )
+        .select("protocol_key", "proto", "service", "osi_layer", "layer_order", "layer_description", "is_encrypted")
     )
 
-    return {"dim_time": dim_time, "dim_port": dim_port, "dim_protocol": dim_protocol}
+    return {
+        "dim_time": dim_time,
+        "dim_host": dim_host,
+        "dim_port": dim_port,
+        "dim_protocol": dim_protocol,
+    }
+
 
 def build_facts_by_direction(df_silver):
     df_tagged = (
         df_silver
+        # Các khóa ngoại (Foreign Keys) khớp 1-1 với 4 bảng Dimension
         .withColumn("time_key", F.date_trunc("minute", F.col("event_time")))
-        .withColumn("orig_is_local", F.col("orig_h").rlike(PRIVATE_IP_REGEX))
-        .withColumn("resp_is_local", F.col("resp_h").rlike(PRIVATE_IP_REGEX))
+        .withColumn("date_key", F.to_date("event_time"))
+        .withColumn("hour", F.hour("event_time"))
+        .withColumn("orig_port_proto_key", F.concat_ws("_", F.col("orig_p"), F.col("proto")))
+        .withColumn("resp_port_proto_key", F.concat_ws("_", F.col("resp_p"), F.col("proto")))
+        .withColumn("protocol_key", F.concat_ws("_", F.col("proto"), F.col("service")))
+        # Các độ đo tổng hợp & phân loại kích thước gói tin phục vụ BI
+        .withColumn("total_bytes", F.col("orig_bytes") + F.col("resp_bytes"))
+        .withColumn("total_pkts", F.col("orig_pkts") + F.col("resp_pkts"))
+        .withColumn("flow_size_category",
+            F.when(F.col("pkt_len_mean") < 128, "Small (<128B)")
+             .when(F.col("pkt_len_mean") <= 1024, "Medium (128B-1KB)")
+             .otherwise("Large (>1KB)")
+        )
+        # Xác định hướng lưu lượng
+        .withColumn("orig_is_local", F.col("orig_h").rlike(PRIVATE_IP_REGEX) | F.col("orig_h").startswith("fe80:"))
+        .withColumn("resp_is_local", F.col("resp_h").rlike(PRIVATE_IP_REGEX) | F.col("resp_h").startswith("fe80:"))
         .withColumn("traffic_direction",
             F.when(F.col("orig_is_local") & F.col("resp_is_local"), "local")
              .when(F.col("orig_is_local") & (~F.col("resp_is_local")), "outbound")

@@ -31,4 +31,6 @@ def run(df_conn):
         .withColumn("fin_flag_cnt", F.when(F.col("history_clean").rlike("[Ff]"), 1).otherwise(0))
         .withColumn("rst_flag_cnt", F.when(F.col("history_clean").rlike("[Rr]"), 1).otherwise(0))
         .withColumn("ack_flag_cnt", F.when(F.col("history_clean").rlike("[Aa]"), 1).otherwise(0))
+        .withColumn("psh_flag_cnt", F.when(F.col("history_clean").rlike("[Pp]"), 1).otherwise(0))
+        .withColumn("urg_flag_cnt", F.when(F.col("history_clean").rlike("[Uu]"), 1).otherwise(0))
     )

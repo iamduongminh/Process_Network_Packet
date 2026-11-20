@@ -85,6 +85,7 @@ def run(logs: dict):
         "fwd_pkt_len_mean", "bwd_pkt_len_mean", "down_up_ratio",
         "orig_to_resp_pkt_ratio", "flow_byts_s", "flow_pkts_s",
         "syn_flag_cnt", "fin_flag_cnt", "rst_flag_cnt", "ack_flag_cnt",
+        "psh_flag_cnt", "urg_flag_cnt",
         # Nhóm thống kê vi mô gói tin
         F.coalesce(F.col("pkt_len_min"), F.lit(0)).alias("pkt_len_min"),
         F.coalesce(F.col("pkt_len_max"), F.lit(0)).alias("pkt_len_max"),
