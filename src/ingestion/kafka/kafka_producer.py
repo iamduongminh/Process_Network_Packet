@@ -8,10 +8,10 @@ producer = Producer(conf)
 
 def delivery_report(err, msg):
     if err is not None:
-        print(f"Lỗi gửi tin: {err}")
+        print(f"[ERROR] Message delivery failed: {err}")
 
 def tail_and_publish(file_path, topic_name):
-    print(f"Đang đẩy dữ liệu từ {file_path} vào topic '{topic_name}'...")
+    print(f"[Kafka] Streaming data from {file_path} to topic '{topic_name}'...")
     try:
         with open(file_path, 'r') as f:
             for line in f:
@@ -22,9 +22,9 @@ def tail_and_publish(file_path, topic_name):
                     producer.poll(0)
                     time.sleep(0.01) # Giả lập luồng streaming trễ 10ms
             producer.flush()
-            print(f"Hoàn tất đẩy {topic_name}.")
+            print(f"[Kafka] Completed publishing to '{topic_name}'.")
     except FileNotFoundError:
-        print(f"Chưa tìm thấy file {file_path}. Hãy chạy Zeek trước.")
+        print(f"[ERROR] File not found: {file_path}. Run Zeek extraction first.")
 
 if __name__ == '__main__':
     log_dir = "../zeek_raw"

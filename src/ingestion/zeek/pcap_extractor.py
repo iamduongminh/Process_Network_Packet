@@ -13,7 +13,7 @@ GZIP_MAGIC = b"\x1f\x8b"
 def sanitize_pcap(pcap_path: str, work_dir: str) -> str:
     """Kiểm tra Magic Bytes và tự động chuẩn hóa về định dạng libpcap chuẩn"""
     if not os.path.exists(pcap_path) or os.path.getsize(pcap_path) < 24:
-        raise ValueError(f"File PCAP không tồn tại hoặc quá nhỏ (rỗng/hỏng header): {pcap_path}")
+        raise ValueError(f"PCAP file not found or corrupted/empty header: {pcap_path}")
 
     with open(pcap_path, "rb") as f:
         header = f.read(4)
@@ -33,8 +33,8 @@ def sanitize_pcap(pcap_path: str, work_dir: str) -> str:
     if header == PCAPNG_MAGIC or header not in PCAP_MAGICS:
         if shutil.which("editcap") is None:
             raise RuntimeError(
-                f"File {os.path.basename(pcap_path)} không phải libpcap chuẩn (Magic: {header.hex()}). "
-                "Cài đặt 'wireshark-common' (editcap) để tự động chuyển đổi."
+                f"File {os.path.basename(pcap_path)} is not standard libpcap (Magic: {header.hex()}). "
+                "Install 'wireshark-common' (editcap) for automatic conversion."
             )
         sanitized_path = os.path.join(work_dir, "sanitized_libpcap.pcap")
         subprocess.run(["editcap", "-F", "libpcap", target_pcap, sanitized_path], check=True)
@@ -52,7 +52,7 @@ def extract_pcap_to_bronze(pcap_path: str, bronze_output_dir: str, zeek_script_p
 
     # Dùng cờ -C để bỏ qua lỗi TCP checksum offloading
     cmd = ["zeek", "-C", "-r", os.path.abspath(valid_pcap), os.path.abspath(zeek_script_path)]
-    print(f"[Bronze] Đang bóc tách gói tin bằng Zeek: {os.path.basename(pcap_path)} ...")
+    print(f"[Bronze] Extracting packets with Zeek: {os.path.basename(pcap_path)} ...")
     subprocess.run(cmd, cwd=bronze_output_dir, check=True)
 
     # Xóa file tạm trung gian (nếu có) để tầng Bronze chỉ giữ lại các file .log

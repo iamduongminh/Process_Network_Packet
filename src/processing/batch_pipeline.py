@@ -1,4 +1,3 @@
-from email import headerregistry
 import os
 import argparse
 import glob
@@ -42,8 +41,8 @@ def save_table(df, output_path: str, fmt: str):
 
 def main():
     parser = argparse.ArgumentParser(description="NIDS Medallion Batch Pipeline")
-    parser.add_argument("--pcap", type=str, required=True, help="Đường dẫn tới file .pcap")
-    parser.add_argument("--format", type=str, choices=["csv", "parquet"], default="parquet", help="Định dạng lưu trữ")
+    parser.add_argument("--pcap", type=str, required=True, help="Path to input .pcap file")
+    parser.add_argument("--format", type=str, choices=["csv", "parquet"], default="parquet", help="Output storage format")
     args = parser.parse_args()
 
     pcap_stem = os.path.splitext(os.path.basename(args.pcap))[0]
@@ -57,7 +56,7 @@ def main():
     spark.sparkContext.setLogLevel("WARN")
     schemas = get_zeek_schemas()
 
-    print("[Silver] Đang hợp nhất 8 luồng dữ liệu...")
+    print("[Silver] Merging 8 Zeek log streams...")
     logs = {
         name: read_bronze_log(spark, os.path.join(bronze_path, f"{name}.log"), schema)
         for name, schema in schemas.items()
@@ -69,7 +68,7 @@ def main():
     save_table(df_silver, silver_out, args.format)
 
     # 3. TẦNG GOLD - NHÁNH 1: FEATURE STORE (Phục vụ AI/ML)
-    print("[Gold - Feature Store] Đang tạo đặc trưng hành vi & cửa sổ thời gian...")
+    print("[Gold - Feature Store] Generating behavioral and time-window features...")
     ml_drop_cols = ["event_time", "uid", "orig_h", "resp_h", "proto", "service", "conn_state"]
     df_ml_flows = df_silver.drop(*ml_drop_cols)
     df_ml_windows = windowing.run(df_silver)
@@ -79,14 +78,14 @@ def main():
     save_table(df_ml_windows, os.path.join(fs_base, "window_metrics"), args.format)
 
     # 4. TẦNG GOLD - NHÁNH 2: DATA MODEL (Star Schema phục vụ BI)
-    print("[Gold - Data Model] Đang tách bảng Dimension & Fact...")
+    print("[Gold - Data Model] Building Dimension and Fact tables...")
     dw_base = os.path.join(GOLD_DATA_MODEL_DIR, pcap_stem)
     for name, df_dim in modeling.build_dimensions(df_silver).items():
         save_table(df_dim, os.path.join(dw_base, name), args.format)
     for name, df_fact in modeling.build_facts_by_direction(df_silver).items():
         save_table(df_fact, os.path.join(dw_base, name), args.format)
 
-    print(f"[SUCCESS] Hoàn tất xử lý {pcap_stem}: {df_silver.count()} phiên.")
+    print(f"[SUCCESS] Completed processing {pcap_stem}: {df_silver.count()} flows.")
     df_silver.unpersist()
     spark.stop()
 
