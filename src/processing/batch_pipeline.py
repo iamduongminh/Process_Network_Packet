@@ -1,5 +1,8 @@
+from email import headerregistry
 import os
 import argparse
+import glob
+import shutil
 from pyspark.sql import functions as F
 
 from configs.zeek_schemas import (
@@ -18,10 +21,24 @@ def read_bronze_log(spark, log_path: str, schema):
     return df.withColumn("event_time", F.to_timestamp(F.col("ts")))
 
 def save_table(df, output_path: str, fmt: str):
+    """Ghi DataFrame ra file đơn sạch sẽ (loại bỏ part-0000, _SUCCESS và .crc)"""
+    tmp_dir = output_path + "_tmp"
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir)
+
     if fmt == "csv":
-        df.coalesce(1).write.mode("overwrite").option("header", "true").csv(output_path)
+        df.coalesce(1).write.mode("overwrite").option("header", "true").csv(tmp_dir)
+        part_files = glob.glob(os.path.join(tmp_dir, "part-*.csv"))
+        final_file = f"{output_path}.csv"
     else:
-        df.write.mode("overwrite").parquet(output_path)
+        df.coalesce(1).write.mode("overwrite").parquet(tmp_dir)
+        part_files = glob.glob(os.path.join(tmp_dir, "part-*.parquet"))
+        final_file = f"{output_path}.parquet"
+
+    if part_files:
+        os.makedirs(os.path.dirname(final_file), exist_ok=True)
+        shutil.move(part_files[0], final_file)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
 
 def main():
     parser = argparse.ArgumentParser(description="NIDS Medallion Batch Pipeline")
@@ -48,26 +65,26 @@ def main():
     logs["conn"] = cleaning.run(logs["conn"])
     df_silver = enrichment.run(logs).cache()
 
-    silver_out = os.path.join(SILVER_DIR, pcap_stem, f"unified_flows_{args.format}")
+    silver_out = os.path.join(SILVER_DIR, pcap_stem, "unified_flows")
     save_table(df_silver, silver_out, args.format)
 
     # 3. TẦNG GOLD - NHÁNH 1: FEATURE STORE (Phục vụ AI/ML)
     print("[Gold - Feature Store] Đang tạo đặc trưng hành vi & cửa sổ thời gian...")
-    ml_drop_cols = ["uid", "orig_h", "resp_h", "proto", "service", "conn_state"]
+    ml_drop_cols = ["event_time", "uid", "orig_h", "resp_h", "proto", "service", "conn_state"]
     df_ml_flows = df_silver.drop(*ml_drop_cols)
     df_ml_windows = windowing.run(df_silver)
 
     fs_base = os.path.join(GOLD_FEATURE_STORE_DIR, pcap_stem)
-    save_table(df_ml_flows, os.path.join(fs_base, f"flow_features_{args.format}"), args.format)
-    save_table(df_ml_windows, os.path.join(fs_base, f"window_metrics_{args.format}"), args.format)
+    save_table(df_ml_flows, os.path.join(fs_base, "flow_features"), args.format)
+    save_table(df_ml_windows, os.path.join(fs_base, "window_metrics"), args.format)
 
     # 4. TẦNG GOLD - NHÁNH 2: DATA MODEL (Star Schema phục vụ BI)
     print("[Gold - Data Model] Đang tách bảng Dimension & Fact...")
     dw_base = os.path.join(GOLD_DATA_MODEL_DIR, pcap_stem)
     for name, df_dim in modeling.build_dimensions(df_silver).items():
-        save_table(df_dim, os.path.join(dw_base, f"{name}_{args.format}"), args.format)
+        save_table(df_dim, os.path.join(dw_base, name), args.format)
     for name, df_fact in modeling.build_facts_by_direction(df_silver).items():
-        save_table(df_fact, os.path.join(dw_base, f"{name}_{args.format}"), args.format)
+        save_table(df_fact, os.path.join(dw_base, name), args.format)
 
     print(f"[SUCCESS] Hoàn tất xử lý {pcap_stem}: {df_silver.count()} phiên.")
     df_silver.unpersist()
