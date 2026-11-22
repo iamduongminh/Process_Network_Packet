@@ -1,0 +1,88 @@
+services:
+  # 1. MinIO Object Storage (Tự tạo bucket 'warehouse' qua thư mục /data/warehouse)
+  minio:
+    image: minio/minio:latest
+    container_name: nids-minio
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    ports:
+      - "9000:9000"   # S3 API endpoint
+      - "9001:9001"   # Web Console UI
+    entrypoint: ["/bin/sh", "-c", "mkdir -p /data/warehouse && exec minio server /data --console-address ':9001'"]
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nids_net
+
+  # 2. Apache Iceberg REST Catalog (Đồng bộ metadata bảng giữa Spark và Trino)
+  iceberg-rest:
+    image: tabulario/iceberg-rest:latest
+    container_name: nids-iceberg-rest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      CATALOG_URI: jdbc:sqlite:/var/lib/iceberg-rest/catalog.db
+    ports:
+      - "8181:8181"
+    volumes:
+      - iceberg_catalog_data:/var/lib/iceberg-rest
+    networks:
+      - nids_net
+
+  # 3. Trino Distributed SQL Query Engine
+  trino:
+    image: trinodb/trino:457
+    container_name: nids-trino
+    depends_on:
+      - iceberg-rest
+      - minio
+    ports:
+      - "8383:8080"   # Trino Web UI & JDBC/SQLAlchemy endpoint
+    volumes:
+      # - ./trino/etc:/etc/trino:ro
+      - ./trino/etc:/usr/lib/trino/etc:ro
+      - ./trino/catalog:/etc/trino/catalog:ro
+    networks:
+      - nids_net
+
+  # 4. Apache Superset BI Visualization
+  superset:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+    container_name: nids-superset
+    depends_on:
+      - trino
+    environment:
+      SUPERSET_SECRET_KEY: "nids_lakehouse_super_secret_key_change_me"
+      SUPERSET_LOAD_EXAMPLES: "no"
+    ports:
+      - "8088:8088"
+    volumes:
+      - superset_home:/app/superset_home
+      - ./superset/bootstrap-superset.sh:/app/bootstrap-superset.sh:ro
+    networks:
+      - nids_net
+
+networks:
+  nids_net:
+    driver: bridge
+
+volumes:
+  minio_data:
+  iceberg_catalog_data:
+  superset_home:
