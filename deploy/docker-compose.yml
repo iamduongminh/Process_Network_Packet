@@ -30,13 +30,14 @@ services:
   iceberg-rest:
     image: ${ICEBERG_REST_IMAGE}
     container_name: nids-iceberg-rest
+    user: "${UID:-1000}:${GID:-1000}"
     depends_on:
       minio:
         condition: service_healthy
     environment:
       AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
-      AWS_REGION: us-east-1
+      AWS_REGION: ${MINIO_REGION}
       CATALOG_WAREHOUSE: s3://${WAREHOUSE_BUCKET}/
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
       CATALOG_S3_ENDPOINT: http://minio:9000
@@ -44,8 +45,10 @@ services:
       CATALOG_URI: jdbc:sqlite:/var/lib/iceberg-rest/catalog.db
     ports:
       - "8181:8181"
+      # Blind Mount thay vì Named Volume
+      # Nếu dùng Named Volume, Docker gán quyền theo Image (non-root) => Permission Denied
     volumes:
-      - iceberg_catalog_data:/var/lib/iceberg-rest
+      - ./data/iceberg-catalog:/var/lib/iceberg-rest
     mem_limit: 512m
     cpus: "0.5"
     healthcheck:
@@ -141,5 +144,4 @@ networks:
 
 volumes:
   minio_data:
-  iceberg_catalog_data:
   superset_home:

@@ -20,3 +20,5 @@ models/*
 *.log
 *.pcap
 .DS_Store
+deploy/data/
+deploy/.env
