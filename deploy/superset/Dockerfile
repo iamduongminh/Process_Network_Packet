@@ -1,5 +1,6 @@
-FROM apache/superset:latest
+ARG SUPERSET_BASE_IMAGE=apache/superset@sha256:16b50bbef6648912a79e3293d418fefa743ce555d36c5af6b85d859119ed7f88
+FROM ${SUPERSET_BASE_IMAGE}
 
 USER root
-RUN pip install --no-cache-dir trino
+RUN pip install --no-cache-dir trino==0.330.0
 USER superset

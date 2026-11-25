@@ -1,37 +1,43 @@
 services:
-  # 1. MinIO Object Storage (Tự tạo bucket 'warehouse' qua thư mục /data/warehouse)
+  # 1. MinIO Object Storage
   minio:
-    image: minio/minio:latest
+    image: ${MINIO_IMAGE}
     container_name: nids-minio
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: password
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_DOMAIN: minio
     ports:
       - "9000:9000"   # S3 API endpoint
       - "9001:9001"   # Web Console UI
-    entrypoint: ["/bin/sh", "-c", "mkdir -p /data/warehouse && exec minio server /data --console-address ':9001'"]
+    entrypoint: ["/bin/sh", "-c", "mkdir -p /data/${WAREHOUSE_BUCKET} && exec minio server /data --console-address ':9001'"]
     volumes:
       - minio_data:/data
+    mem_limit: 1g
+    cpus: "1.0"
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
     networks:
-      - nids_net
+      nids_net:
+        aliases:
+          - ${WAREHOUSE_BUCKET}.minio
 
-  # 2. Apache Iceberg REST Catalog (Đồng bộ metadata bảng giữa Spark và Trino)
+  # 2. Apache Iceberg REST Catalog
   iceberg-rest:
-    image: tabulario/iceberg-rest:latest
+    image: ${ICEBERG_REST_IMAGE}
     container_name: nids-iceberg-rest
     depends_on:
       minio:
         condition: service_healthy
     environment:
-      AWS_ACCESS_KEY_ID: admin
-      AWS_SECRET_ACCESS_KEY: password
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
       AWS_REGION: us-east-1
-      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_WAREHOUSE: s3://${WAREHOUSE_BUCKET}/
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
       CATALOG_S3_ENDPOINT: http://minio:9000
       CATALOG_S3_PATH__STYLE__ACCESS: "true"
@@ -40,41 +46,92 @@ services:
       - "8181:8181"
     volumes:
       - iceberg_catalog_data:/var/lib/iceberg-rest
+    mem_limit: 512m
+    cpus: "0.5"
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/localhost/8181' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
     networks:
       - nids_net
 
   # 3. Trino Distributed SQL Query Engine
   trino:
-    image: trinodb/trino:457
+    image: ${TRINO_IMAGE}
     container_name: nids-trino
     depends_on:
-      - iceberg-rest
-      - minio
+      iceberg-rest:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     ports:
       - "8383:8080"   # Trino Web UI & JDBC/SQLAlchemy endpoint
     volumes:
       # - ./trino/etc:/etc/trino:ro
       - ./trino/etc:/usr/lib/trino/etc:ro
       - ./trino/catalog:/etc/trino/catalog:ro
+    mem_limit: 2560m
+    cpus: "2.0"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
     networks:
       - nids_net
 
-  # 4. Apache Superset BI Visualization
+  # 4. Superset One-Shot Init (Tự động migrate DB & tạo tài khoản admin)
+  superset-init:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+      args:
+        SUPERSET_BASE_IMAGE: ${SUPERSET_BASE_IMAGE}
+    container_name: nids-superset-init
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      SUPERSET_LOAD_EXAMPLES: "no"
+    volumes:
+      - superset_home:/app/superset_home
+    mem_limit: 1g
+    cpus: "1.0"
+    command: >
+      /bin/bash -c "
+      superset db upgrade &&
+      superset fab create-admin --username ${SUPERSET_ADMIN_USER} --firstname Admin --lastname NIDS --email admin@nids.local --password ${SUPERSET_ADMIN_PASSWORD} || true &&
+      superset init
+      "
+    networks:
+      - nids_net
+
+  # 5. Apache Superset BI Visualization
   superset:
     build:
       context: ./superset
       dockerfile: Dockerfile
+      args:
+        SUPERSET_BASE_IMAGE: ${SUPERSET_BASE_IMAGE}
     container_name: nids-superset
     depends_on:
-      - trino
+      superset-init:
+        condition: service_completed_successfully
+      trino:
+        condition: service_healthy
     environment:
-      SUPERSET_SECRET_KEY: "nids_lakehouse_super_secret_key_change_me"
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
       SUPERSET_LOAD_EXAMPLES: "no"
     ports:
       - "8088:8088"
     volumes:
       - superset_home:/app/superset_home
-      - ./superset/bootstrap-superset.sh:/app/bootstrap-superset.sh:ro
+    mem_limit: 1536m
+    cpus: "1.5"
+    restart: unless-stopped
     networks:
       - nids_net
 
