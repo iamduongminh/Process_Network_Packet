@@ -2,5 +2,5 @@ ARG SUPERSET_BASE_IMAGE=apache/superset:6.1.0@sha256:16b50bbef6648912a79e3293d41
 FROM ${SUPERSET_BASE_IMAGE}
 
 USER root
-RUN pip install --no-cache-dir trino==0.330.0
+RUN uv pip install --python /app/.venv/bin/python --no-cache trino==0.330.0
 USER superset
