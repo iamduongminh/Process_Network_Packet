@@ -12,6 +12,9 @@ services:
       - "9001:9001"   # Web Console UI
     entrypoint: ["/bin/sh", "-c", "mkdir -p /data/${WAREHOUSE_BUCKET} && exec minio server /data --console-address ':9001'"]
     volumes:
+      # Blind Mount:
+      # - ./data/minio:/data
+      # Named Volume:
       - minio_data:/data
     mem_limit: 1g
     cpus: "1.0"
@@ -48,6 +51,7 @@ services:
       # Blind Mount thay vì Named Volume
       # Nếu dùng Named Volume, Docker gán quyền theo Image (non-root) => Permission Denied
     volumes:
+      # - iceberg_catalog_data:/var/lib/iceberg-rest
       - ./data/iceberg-catalog:/var/lib/iceberg-rest
     mem_limit: 512m
     cpus: "0.5"
@@ -144,4 +148,5 @@ networks:
 
 volumes:
   minio_data:
+  # iceberg_catalog_data:
   superset_home:
