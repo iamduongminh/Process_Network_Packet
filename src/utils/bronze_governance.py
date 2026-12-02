@@ -1,0 +1,403 @@
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import boto3
+from botocore.client import Config
+from dotenv import load_dotenv
+from pyspark.sql import SparkSession, functions as F
+from pyspark.sql.types import (
+    LongType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / "deploy" / ".env", override=False)
+
+
+MANIFEST_SCHEMA = StructType([
+    StructField("batch_id", StringType(), False),
+    StructField("pcap_sha256", StringType(), False),
+    StructField("source_file", StringType(), False),
+    StructField("pcap_stem", StringType(), False),
+    StructField("file_size_bytes", LongType(), False),
+    StructField("ingested_at", TimestampType(), False),
+    StructField("ingest_date", StringType(), False),
+    StructField("bronze_s3_uri", StringType(), False),
+    StructField("zeek_filter_sha256", StringType(), False),
+    StructField("pipeline_version", StringType(), False),
+    StructField("log_summary_json", StringType(), False),
+    StructField("status", StringType(), False),
+    StructField("error_message", StringType(), True),
+])
+
+
+def compute_sha256(file_path: str) -> str:
+    """Tính mã băm SHA-256 theo từng chunk 1MB để không tốn RAM với file PCAP lớn."""
+    sha256 = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1048576), b""):
+            sha256.update(chunk)
+    return sha256.hexdigest()
+
+
+def get_pipeline_version(project_root: Path) -> str:
+    """Lấy Git commit hash hiện tại hoặc fallback về biến môi trường PIPELINE_VERSION."""
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(project_root),
+            stderr=subprocess.DEVNULL,
+        ).decode("utf-8").strip()
+        if commit:
+            return commit
+    except Exception:
+        pass
+    return os.getenv("PIPELINE_VERSION", "unknown")
+
+
+def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_csv_set(val: Optional[str], default: List[str]) -> set:
+    if not val or not val.strip():
+        return set(default)
+    return {item.strip() for item in val.split(",") if item.strip()}
+
+
+class BronzeGovernanceManager:
+    def __init__(
+        self,
+        spark: SparkSession,
+        project_root: Path = PROJECT_ROOT,
+        catalog_name: str = "iceberg",
+        enable_gzip: Optional[bool] = None,
+        gzip_level: Optional[int] = None,
+        upload_workers: Optional[int] = None,
+        retention_days: Optional[int] = None,
+        mandatory_logs: Optional[List[str]] = None,
+        required_core_fields: Optional[List[str]] = None,
+    ):
+        self.spark = spark
+        self.project_root = project_root
+        self.catalog = catalog_name
+        self.manifest_table = f"{self.catalog}.bronze.ingestion_manifest"
+
+        # Cấu hình lưu trữ & đường dẫn S3
+        self.bucket_name = os.getenv("WAREHOUSE_BUCKET", "warehouse")
+        self.bronze_prefix = os.getenv("BRONZE_PREFIX", "bronze").strip("/")
+        self.quarantine_prefix = os.getenv("QUARANTINE_PREFIX", "quarantine").strip("/")
+
+        # Cấu hình nén & hiệu năng upload
+        self.enable_gzip = (
+            enable_gzip
+            if enable_gzip is not None
+            else _str_to_bool(os.getenv("BRONZE_ENABLE_GZIP"), default=True)
+        )
+        self.gzip_level = gzip_level if gzip_level is not None else int(os.getenv("BRONZE_GZIP_LEVEL", "1"))
+        self.upload_workers = (
+            upload_workers if upload_workers is not None else int(os.getenv("BRONZE_UPLOAD_WORKERS", "4"))
+        )
+
+        # Cấu hình vòng đời & kiểm tra chất lượng đầu vào
+        self.retention_days = (
+            retention_days if retention_days is not None else int(os.getenv("BRONZE_LOCAL_RETENTION_DAYS", "7"))
+        )
+        self.mandatory_logs = (
+            set(mandatory_logs)
+            if mandatory_logs is not None
+            else _parse_csv_set(os.getenv("BRONZE_MANDATORY_LOGS"), ["conn.log"])
+        )
+        self.required_core_fields = (
+            set(required_core_fields)
+            if required_core_fields is not None
+            else _parse_csv_set(os.getenv("BRONZE_REQUIRED_CORE_FIELDS"), ["ts", "uid"])
+        )
+        self.pipeline_version = get_pipeline_version(project_root)
+
+        self.s3_client = boto3.client(
+            "s3",
+            endpoint_url=os.getenv("MINIO_ENDPOINT", "http://localhost:9000"),
+            aws_access_key_id=os.getenv("MINIO_ROOT_USER", "admin"),
+            aws_secret_access_key=os.getenv("MINIO_ROOT_PASSWORD", "password"),
+            region_name=os.getenv("MINIO_REGION", "us-east-1"),
+            config=Config(signature_version="s3v4"),
+        )
+
+        self._ensure_manifest_table()
+
+    def _ensure_manifest_table(self) -> None:
+        self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.bronze")
+        if not self.spark.catalog.tableExists(self.manifest_table):
+            empty_df = self.spark.createDataFrame([], MANIFEST_SCHEMA)
+            (
+                empty_df.writeTo(self.manifest_table)
+                .tableProperty("format-version", "2")
+                .tableProperty("write.parquet.compression-codec", "zstd")
+                .tableProperty("write.metadata.delete-after-commit.enabled", "true")
+                .tableProperty("write.metadata.previous-versions-max", "3")
+                .partitionedBy(F.col("ingest_date"))
+                .create()
+            )
+
+    # ------------------------------------------------------------------
+    # 1. CHỐNG NẠP TRÙNG DỮ LIỆU (IDEMPOTENCY)
+    # ------------------------------------------------------------------
+    def check_duplicate(self, pcap_sha256: str) -> Optional[Dict[str, str]]:
+        """Kiểm tra xem file PCAP (theo SHA-256) đã được nạp thành công trước đó chưa."""
+        rows = (
+            self.spark.table(self.manifest_table)
+            .filter((F.col("pcap_sha256") == pcap_sha256) & (F.col("status") == "SUCCESS"))
+            .select("batch_id", "ingested_at", "bronze_s3_uri")
+            .limit(1)
+            .collect()
+        )
+        if rows:
+            return {
+                "batch_id": rows[0]["batch_id"],
+                "ingested_at": str(rows[0]["ingested_at"]),
+                "bronze_s3_uri": rows[0]["bronze_s3_uri"],
+            }
+        return None
+
+    # ------------------------------------------------------------------
+    # 2. KIỂM TRA CHẤT LƯỢNG ĐẦU VÀO TỐI THIỂU (SANITY CHECK)
+    # ------------------------------------------------------------------
+    def validate_bronze_logs(self, local_bronze_dir: str) -> Tuple[bool, Dict[str, int], Optional[str]]:
+        """
+        Kiểm tra tính toàn vẹn vật lý của log Zeek trước khi đưa vào Lakehouse:
+        - Tồn tại ít nhất 1 file .log khác rỗng và đủ các file trong self.mandatory_logs
+        - Mọi dòng đều parse được JSON (không bị cắt cụt giữa chừng)
+        - Các file log bắt buộc có đủ các trường trong self.required_core_fields
+        """
+        log_files = sorted(Path(local_bronze_dir).glob("*.log"))
+        non_empty_logs = [f for f in log_files if f.stat().st_size > 0]
+
+        if not non_empty_logs:
+            return False, {}, "No non-empty Zeek .log files generated from PCAP."
+
+        existing_names = {f.name for f in non_empty_logs}
+        missing_mandatory = self.mandatory_logs - existing_names
+        if missing_mandatory:
+            return False, {}, f"Missing or empty mandatory log files: {sorted(missing_mandatory)}"
+
+        record_counts: Dict[str, int] = {}
+
+        for log_path in non_empty_logs:
+            count = 0
+            is_mandatory = log_path.name in self.mandatory_logs
+            try:
+                with open(log_path, "r", encoding="utf-8") as f:
+                    for line_num, line in enumerate(f, start=1):
+                        line = line.strip()
+                        if not line:
+                            continue
+                        record = json.loads(line)
+                        if not isinstance(record, dict):
+                            return False, record_counts, f"{log_path.name}:{line_num} is not a JSON object."
+                        if is_mandatory and self.required_core_fields and not self.required_core_fields.issubset(record.keys()):
+                            return (
+                                False,
+                                record_counts,
+                                f"{log_path.name}:{line_num} missing required fields {sorted(self.required_core_fields)}.",
+                            )
+                        count += 1
+            except Exception as exc:
+                return False, record_counts, f"Corrupted JSON in {log_path.name}: {exc}"
+
+            if count == 0:
+                return False, record_counts, f"{log_path.name} contains 0 valid JSON records."
+            record_counts[log_path.name] = count
+
+        return True, record_counts, None
+
+    # ------------------------------------------------------------------
+    # 3. NÉN GZIP MỨC NHẸ & ĐẨY APPEND-ONLY THEO HIVE-STYLE LÊN MINIO
+    # ------------------------------------------------------------------
+    def _prefix_exists(self, prefix: str) -> bool:
+        resp = self.s3_client.list_objects_v2(Bucket=self.bucket_name, Prefix=prefix, MaxKeys=1)
+        return resp.get("KeyCount", 0) > 0
+
+    def _compress_and_upload_file(
+        self,
+        log_path: Path,
+        s3_prefix: str,
+        s3_metadata: Dict[str, str],
+    ) -> str:
+        if self.enable_gzip:
+            gz_path = log_path.with_suffix(".log.gz")
+            try:
+                with open(log_path, "rb") as f_in, gzip.open(gz_path, "wb", compresslevel=self.gzip_level) as f_out:
+                    shutil.copyfileobj(f_in, f_out, length=65536)
+
+                s3_key = f"{s3_prefix}/{gz_path.name}"
+                self.s3_client.upload_file(
+                    Filename=str(gz_path),
+                    Bucket=self.bucket_name,
+                    Key=s3_key,
+                    ExtraArgs={
+                        "ContentType": "application/gzip",
+                        "ContentEncoding": "gzip",
+                        "Metadata": s3_metadata,
+                    },
+                )
+                return s3_key
+            finally:
+                if gz_path.exists():
+                    gz_path.unlink()
+        else:
+            s3_key = f"{s3_prefix}/{log_path.name}"
+            self.s3_client.upload_file(
+                Filename=str(log_path),
+                Bucket=self.bucket_name,
+                Key=s3_key,
+                ExtraArgs={
+                    "ContentType": "text/plain",
+                    "Metadata": s3_metadata,
+                },
+            )
+            return s3_key
+
+    def archive_to_minio_append_only(
+        self,
+        local_bronze_dir: str,
+        pcap_path: str,
+        pcap_stem: str,
+        zeek_filter_path: str,
+        pcap_sha256: str,
+    ) -> str:
+        """
+        Kiểm tra chất lượng, nén Gzip mức nhẹ (nếu bật), đẩy Append-Only lên MinIO theo Hive-style
+        (year=YYYY/month=MM/day=DD) và ghi lại toàn bộ Data Lineage vào Iceberg.
+        """
+        now_utc = datetime.now(timezone.utc)
+        batch_id = str(uuid.uuid4())
+        ingest_date = now_utc.strftime("%Y-%m-%d")
+        hive_partition = now_utc.strftime("year=%Y/month=%m/day=%d")
+
+        file_size = os.path.getsize(pcap_path)
+        source_file = os.path.basename(pcap_path)
+        zeek_filter_sha256 = compute_sha256(zeek_filter_path) if os.path.exists(zeek_filter_path) else "none"
+
+        # Bước A: Kiểm tra chất lượng đầu vào tối thiểu
+        is_valid, record_counts, err_msg = self.validate_bronze_logs(local_bronze_dir)
+
+        if not is_valid:
+            quarantine_target = f"{self.quarantine_prefix}/{hive_partition}/{pcap_stem}__{batch_id[:8]}"
+            for f in Path(local_bronze_dir).glob("*.log"):
+                if f.stat().st_size > 0:
+                    self.s3_client.upload_file(
+                        str(f),
+                        self.bucket_name,
+                        f"{quarantine_target}/{f.name}",
+                    )
+            quarantine_uri = f"s3a://{self.bucket_name}/{quarantine_target}"
+            self._append_manifest_record(
+                batch_id=batch_id,
+                pcap_sha256=pcap_sha256,
+                source_file=source_file,
+                pcap_stem=pcap_stem,
+                file_size_bytes=file_size,
+                ingested_at=now_utc,
+                ingest_date=ingest_date,
+                bronze_s3_uri=quarantine_uri,
+                zeek_filter_sha256=zeek_filter_sha256,
+                log_summary_json=json.dumps(record_counts),
+                status="QUARANTINED",
+                error_message=err_msg,
+            )
+            shutil.rmtree(local_bronze_dir, ignore_errors=True)
+            raise ValueError(f"[Bronze Quarantine] Batch {batch_id} rejected: {err_msg} (Moved to {quarantine_uri})")
+
+        # Bước B: Đảm bảo Append-Only tuyệt đối (không bao giờ ghi đè prefix cũ trên MinIO)
+        base_prefix = f"{self.bronze_prefix}/{hive_partition}/{pcap_stem}"
+        target_prefix = f"{base_prefix}__{batch_id[:8]}" if self._prefix_exists(base_prefix) else base_prefix
+
+        s3_metadata = {
+            "batch-id": batch_id,
+            "pcap-sha256": pcap_sha256,
+            "source-file": source_file,
+            "zeek-filter-sha256": zeek_filter_sha256,
+            "pipeline-version": self.pipeline_version,
+            "ingested-at": now_utc.isoformat(),
+        }
+
+        non_empty_logs = [f for f in Path(local_bronze_dir).glob("*.log") if f.stat().st_size > 0]
+        with ThreadPoolExecutor(max_workers=self.upload_workers) as executor:
+            futures = [
+                executor.submit(self._compress_and_upload_file, log_file, target_prefix, s3_metadata)
+                for log_file in non_empty_logs
+            ]
+            for fut in futures:
+                fut.result()
+
+        bronze_s3_uri = f"s3a://{self.bucket_name}/{target_prefix}"
+
+        # Bước C: Ghi nhận Data Lineage (Append-Only vào Iceberg)
+        self._append_manifest_record(
+            batch_id=batch_id,
+            pcap_sha256=pcap_sha256,
+            source_file=source_file,
+            pcap_stem=pcap_stem,
+            file_size_bytes=file_size,
+            ingested_at=now_utc,
+            ingest_date=ingest_date,
+            bronze_s3_uri=bronze_s3_uri,
+            zeek_filter_sha256=zeek_filter_sha256,
+            log_summary_json=json.dumps(record_counts),
+            status="SUCCESS",
+            error_message=None,
+        )
+
+        fmt_label = "Gzip" if self.enable_gzip else "raw"
+        print(f"  [Bronze -> MinIO] Archived {len(non_empty_logs)} {fmt_label} logs (Append-Only): {bronze_s3_uri}")
+        return bronze_s3_uri
+
+    def _append_manifest_record(self, **kwargs) -> None:
+        kwargs["pipeline_version"] = self.pipeline_version
+        df_record = self.spark.createDataFrame([kwargs], schema=MANIFEST_SCHEMA)
+        df_record.coalesce(1).writeTo(self.manifest_table).append()
+
+    # ------------------------------------------------------------------
+    # 4. CHÍNH SÁCH LƯU LOCAL 7 NGÀY GẦN NHẤT (HOT RETENTION)
+    # ------------------------------------------------------------------
+    def enforce_local_retention(self, bronze_base_dir: str, enable_local: bool = True) -> None:
+        """
+        Nếu ENABLE_LOCAL_STORAGE=false: xóa toàn bộ local bronze.
+        Nếu ENABLE_LOCAL_STORAGE=true: chỉ giữ lại các thư mục con trong N ngày gần nhất.
+        """
+        base_path = Path(bronze_base_dir)
+        if not base_path.exists():
+            return
+
+        if not enable_local:
+            for item in base_path.iterdir():
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+            print("  [Bronze Local] Cleaned all local Bronze directories (ENABLE_LOCAL_STORAGE=false).")
+            return
+
+        cutoff_epoch = time.time() - (self.retention_days * 86400)
+        removed = 0
+        for item in base_path.iterdir():
+            if item.is_dir() and item.stat().st_mtime < cutoff_epoch:
+                shutil.rmtree(item, ignore_errors=True)
+                removed += 1
+
+        if removed > 0:
+            print(f"  [Bronze Local] Evicted {removed} expired directories older than {self.retention_days} days.")
