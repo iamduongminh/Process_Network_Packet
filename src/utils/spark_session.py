@@ -10,10 +10,17 @@ load_dotenv(PROJECT_ROOT / "deploy" / ".env", override=True)
 if os.getenv("JAVA_HOME"):
     os.environ["PATH"] = f"{os.environ['JAVA_HOME']}/bin:" + os.environ.get("PATH", "")
 
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
+MINIO_USER = os.getenv("MINIO_ROOT_USER", "admin")
+MINIO_PASSWORD = os.getenv("MINIO_ROOT_PASSWORD", "password")
+MINIO_REGION = os.getenv("MINIO_REGION", "us-east-1")
+WAREHOUSE_BUCKET = os.getenv("WAREHOUSE_BUCKET", "warehouse")
+CATALOG_URI = os.getenv("ICEBERG_REST_URI", "http://localhost:8181")
+
 # Ánh xạ thông tin MinIO sang biến chuẩn của AWS SDK v2 (S3FileIO)
-os.environ.setdefault("AWS_ACCESS_KEY_ID", os.getenv("MINIO_ROOT_USER", "admin"))
-os.environ.setdefault("AWS_SECRET_ACCESS_KEY", os.getenv("MINIO_ROOT_PASSWORD", "password"))
-os.environ.setdefault("AWS_REGION", "us-east-1")
+os.environ.setdefault("AWS_ACCESS_KEY_ID", MINIO_USER)
+os.environ.setdefault("AWS_SECRET_ACCESS_KEY", MINIO_PASSWORD)
+os.environ.setdefault("AWS_REGION", MINIO_REGION)
 
 from pyspark.sql import SparkSession
 
@@ -31,6 +38,7 @@ def get_spark_session(app_name: str = "NIDS_Batch_Pipeline") -> SparkSession:
         .appName(app_name)
         .master("local[2]")
         .config("spark.driver.memory", "2g")
+        .config("spark.sql.shuffle.partitions", "4")  # Tối ưu cho local[2], tránh mặc định 200 partitions
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.jars.packages", ",".join(packages))
         # Kích hoạt Iceberg SQL Extensions
@@ -41,20 +49,27 @@ def get_spark_session(app_name: str = "NIDS_Batch_Pipeline") -> SparkSession:
         # Khai báo Iceberg REST Catalog & S3FileIO (AWS SDK v2)
         .config("spark.sql.catalog.iceberg", "org.apache.iceberg.spark.SparkCatalog")
         .config("spark.sql.catalog.iceberg.type", "rest")
-        .config("spark.sql.catalog.iceberg.uri", "http://localhost:8181")
-        .config("spark.sql.catalog.iceberg.warehouse", "s3://warehouse/")
+        .config("spark.sql.catalog.iceberg.uri", CATALOG_URI)
+        .config("spark.sql.catalog.iceberg.warehouse", f"s3://{WAREHOUSE_BUCKET}/")
         .config("spark.sql.catalog.iceberg.io-impl", "org.apache.iceberg.aws.s3.S3FileIO")
-        .config("spark.sql.catalog.iceberg.s3.endpoint", "http://localhost:9000")
+        .config("spark.sql.catalog.iceberg.s3.endpoint", MINIO_ENDPOINT)
         .config("spark.sql.catalog.iceberg.s3.path-style-access", "true")
-        .config("spark.sql.catalog.iceberg.s3.access-key-id", "admin")
-        .config("spark.sql.catalog.iceberg.s3.secret-access-key", "password")
-        .config("spark.sql.catalog.iceberg.client.region", "us-east-1")
+        .config("spark.sql.catalog.iceberg.s3.access-key-id", MINIO_USER)
+        .config("spark.sql.catalog.iceberg.s3.secret-access-key", MINIO_PASSWORD)
+        .config("spark.sql.catalog.iceberg.client.region", MINIO_REGION)
         # Cấu hình Hadoop S3A (AWS SDK v1)
-        .config("spark.hadoop.fs.s3a.endpoint", "http://localhost:9000")
-        .config("spark.hadoop.fs.s3a.access.key", "admin")
-        .config("spark.hadoop.fs.s3a.secret.key", "password")
+        .config("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT)
+        .config("spark.hadoop.fs.s3a.access.key", MINIO_USER)
+        .config("spark.hadoop.fs.s3a.secret.key", MINIO_PASSWORD)
         .config("spark.hadoop.fs.s3a.path.style.access", "true")
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+        .config("spark.hadoop.fs.s3a.fast.upload", "true")
+        .config("spark.hadoop.fs.s3a.fast.upload.buffer", "bytebuffer")
+        .config("spark.hadoop.fs.s3a.multipart.size", "67108864")          # 64MB mỗi chunk
+        .config("spark.hadoop.fs.s3a.connection.maximum", "64")            # Tăng pool kết nối HTTP
+        .config("spark.hadoop.fs.s3a.threads.max", "16")                   # Tăng luồng đọc/ghi S3A
+        .config("spark.hadoop.fs.s3a.change.detection.mode", "none")       # Tắt kiểm tra ETag thừa trên local
+        .config("spark.hadoop.fs.s3a.impl.disable.cache", "false")         # Tái sử dụng S3AFileSystem client
         .getOrCreate()
     )
