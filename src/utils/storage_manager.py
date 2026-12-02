@@ -9,6 +9,13 @@ from pyspark.sql import DataFrame, SparkSession, functions as F
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / "deploy" / ".env", override=False)
 
+DIM_PRIMARY_KEYS = {
+    "dim_time": ["time_key"],
+    "dim_host": ["ip_address"],
+    "dim_port": ["port_proto_key"],
+    "dim_protocol": ["protocol_key"],
+}
+
 
 def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
     if val is None:
@@ -18,7 +25,10 @@ def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
 
 class MedallionStorageManager:
     """
-    Quản lý lưu trữ Medallion (Local + Apache Iceberg) tối ưu cho truy vấn phân tích (Trino/Spark).
+    Quản lý lưu trữ Medallion (Local + Apache Iceberg) với:
+    - Tự động tiến hóa Schema (ALTER TABLE ADD COLUMNS)
+    - Hợp nhất khóa chiều Dimension không mất dữ liệu lịch sử
+    - Chống trùng lặp phân vùng Fact/Silver khi chạy lại với --force
     """
 
     def __init__(
@@ -29,6 +39,7 @@ class MedallionStorageManager:
         enable_lakehouse: Optional[bool] = None,
         local_format: Optional[str] = None,
         lakehouse_mode: str = "append",
+        force_reingest: bool = False,
         catalog_name: str = "iceberg",
     ):
         self.spark = spark
@@ -52,7 +63,9 @@ class MedallionStorageManager:
             raise ValueError(f"Unsupported local_format: {self.local_format}. Use 'parquet' or 'csv'.")
 
         self.lakehouse_mode = lakehouse_mode
+        self.force_reingest = force_reingest
         self.catalog = catalog_name
+        self.data_model_version = os.getenv("DATA_MODEL_VERSION", "dm_v1.0")
 
         if self.enable_lakehouse:
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.silver")
@@ -100,6 +113,7 @@ class MedallionStorageManager:
         table_name: str,
         mode: Optional[str] = None,
         partition_cols: Optional[List[str]] = None,
+        replace_partition: bool = False,
     ) -> None:
         if not self.enable_lakehouse:
             return
@@ -118,6 +132,7 @@ class MedallionStorageManager:
             .tableProperty("write.metadata.metrics.default", "truncate(16)")
             .tableProperty("write.metadata.delete-after-commit.enabled", "true")
             .tableProperty("write.metadata.previous-versions-max", "3")
+            .tableProperty("data.model.version", self.data_model_version)
         )
 
         if partition_cols:
@@ -131,6 +146,10 @@ class MedallionStorageManager:
             writer.createOrReplace()
         else:
             self._sync_iceberg_schema(full_table, df_to_write)
+            # Nếu chạy lại với --force, xóa dữ liệu cũ của riêng capture_source này trước khi append
+            if replace_partition and "capture_source" in df.columns:
+                safe_stem = self.pcap_stem.replace("'", "''")
+                self.spark.sql(f"DELETE FROM {full_table} WHERE capture_source = '{safe_stem}'")
             writer.append()
 
         print(f"  [Lakehouse -> Iceberg] Committed ({write_mode}): {full_table}")
@@ -143,6 +162,7 @@ class MedallionStorageManager:
             "silver",
             "unified_flows",
             partition_cols=["capture_source"],
+            replace_partition=self.force_reingest,
         )
 
     def save_gold_feature_store(
@@ -162,6 +182,7 @@ class MedallionStorageManager:
             "gold",
             "window_metrics",
             partition_cols=["capture_source"],
+            replace_partition=self.force_reingest,
         )
 
     def save_gold_data_model(
@@ -174,7 +195,25 @@ class MedallionStorageManager:
 
         for name, df_dim in dimensions.items():
             self._write_local(df_dim, os.path.join(dw_dir, name))
-            self._write_iceberg(df_dim, "gold", name, mode="overwrite")
+            full_table = f"{self.catalog}.gold.{name}"
+
+            if self.enable_lakehouse and self.spark.catalog.tableExists(full_table) and name in DIM_PRIMARY_KEYS:
+                self._sync_iceberg_schema(full_table, df_dim)
+                pk_cols = DIM_PRIMARY_KEYS[name]
+                df_existing = self.spark.table(full_table)
+                # Vật liệu hóa bảng hợp nhất trên RAM để tránh xung đột đọc-ghi đồng thời trên cùng 1 bảng Iceberg
+                df_merged = (
+                    df_existing.unionByName(df_dim, allowMissingColumns=True)
+                    .dropDuplicates(pk_cols)
+                    .cache()
+                )
+                _ = df_merged.count()
+                try:
+                    self._write_iceberg(df_merged, "gold", name, mode="overwrite")
+                finally:
+                    df_merged.unpersist()
+            else:
+                self._write_iceberg(df_dim, "gold", name, mode="overwrite")
 
         for name, df_fact in facts.items():
             self._write_local(df_fact, os.path.join(dw_dir, name))
@@ -183,4 +222,5 @@ class MedallionStorageManager:
                 "gold",
                 name,
                 partition_cols=["capture_source"],
+                replace_partition=self.force_reingest,
             )

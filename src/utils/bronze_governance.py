@@ -16,6 +16,7 @@ from botocore.client import Config
 from dotenv import load_dotenv
 from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.types import (
+    DoubleType,
     LongType,
     StringType,
     StructField,
@@ -67,6 +68,24 @@ MANIFEST_SCHEMA = StructType([
     StructField("error_message", StringType(), True),
     StructField("source_tool", StringType(), True),
     StructField("schema_profile", StringType(), True),
+])
+
+PIPELINE_LINEAGE_SCHEMA = StructType([
+    StructField("batch_id", StringType(), False),
+    StructField("capture_source", StringType(), False),
+    StructField("source_tool", StringType(), False),
+    StructField("schema_profile", StringType(), False),
+    StructField("pipeline_version", StringType(), False),
+    StructField("data_model_version", StringType(), False),
+    StructField("silver_snapshot_id", LongType(), True),
+    StructField("silver_records", LongType(), False),
+    StructField("gold_flow_features_records", LongType(), False),
+    StructField("gold_window_metrics_records", LongType(), False),
+    StructField("gold_fact_records_json", StringType(), False),
+    StructField("gold_dim_records_json", StringType(), False),
+    StructField("completed_at", TimestampType(), False),
+    StructField("ingest_date", StringType(), False),
+    StructField("duration_seconds", DoubleType(), False),
 ])
 
 
@@ -159,6 +178,8 @@ class BronzeGovernanceManager:
         self.project_root = project_root
         self.catalog = catalog_name
         self.manifest_table = f"{self.catalog}.bronze.ingestion_manifest"
+        self.lineage_table = f"{self.catalog}.bronze.pipeline_lineage"
+        self.data_model_version = os.getenv("DATA_MODEL_VERSION", "dm_v1.0")
 
         self.bucket_name = os.getenv("WAREHOUSE_BUCKET", "warehouse")
         self.bronze_prefix = os.getenv("BRONZE_PREFIX", "bronze").strip("/")
@@ -203,6 +224,17 @@ class BronzeGovernanceManager:
         )
 
         self._ensure_manifest_table()
+        self._ensure_lineage_table()
+
+    def _sync_table_schema(self, table_name: str, schema: StructType) -> None:
+        existing_cols = {f.name for f in self.spark.table(table_name).schema.fields}
+        missing_cols = [
+            f"{field.name} {field.dataType.simpleString()}"
+            for field in schema.fields
+            if field.name not in existing_cols
+        ]
+        if missing_cols:
+            self.spark.sql(f"ALTER TABLE {table_name} ADD COLUMNS ({', '.join(missing_cols)})")
 
     def _ensure_manifest_table(self) -> None:
         self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.bronze")
@@ -218,14 +250,23 @@ class BronzeGovernanceManager:
                 .create()
             )
         else:
-            existing_cols = {f.name for f in self.spark.table(self.manifest_table).schema.fields}
-            missing_cols = [
-                f"{field.name} {field.dataType.simpleString()}"
-                for field in MANIFEST_SCHEMA.fields
-                if field.name not in existing_cols
-            ]
-            if missing_cols:
-                self.spark.sql(f"ALTER TABLE {self.manifest_table} ADD COLUMNS ({', '.join(missing_cols)})")
+            self._sync_table_schema(self.manifest_table, MANIFEST_SCHEMA)
+
+    def _ensure_lineage_table(self) -> None:
+        self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.bronze")
+        if not self.spark.catalog.tableExists(self.lineage_table):
+            empty_df = self.spark.createDataFrame([], PIPELINE_LINEAGE_SCHEMA)
+            (
+                empty_df.writeTo(self.lineage_table)
+                .tableProperty("format-version", "2")
+                .tableProperty("write.parquet.compression-codec", "zstd")
+                .tableProperty("write.metadata.delete-after-commit.enabled", "true")
+                .tableProperty("write.metadata.previous-versions-max", "3")
+                .partitionedBy(F.col("ingest_date"))
+                .create()
+            )
+        else:
+            self._sync_table_schema(self.lineage_table, PIPELINE_LINEAGE_SCHEMA)
 
     # ------------------------------------------------------------------
     # 1. CHỐNG NẠP TRÙNG DỮ LIỆU (IDEMPOTENCY)
@@ -379,13 +420,15 @@ class BronzeGovernanceManager:
         pcap_sha256: str,
         source_tool: str = "zeek",
         schema_profile: str = "zeek_conn",
-    ) -> str:
+        batch_id: Optional[str] = None,
+    ) -> Tuple[str, str]:
         """
         Kiểm tra chất lượng, nén Gzip mức nhẹ (nếu bật), đẩy Append-Only lên MinIO theo Hive-style
         và ghi lại Data Lineage vào Iceberg cho cả luồng Zeek (.log) và CICFlowMeter (.csv).
+        Trả về (bronze_s3_uri, batch_id) để lan truyền xuống các tầng Silver và Gold.
         """
         now_utc = datetime.now(timezone.utc)
-        batch_id = str(uuid.uuid4())
+        batch_id = batch_id or str(uuid.uuid4())
         ingest_date = now_utc.strftime("%Y-%m-%d")
         hive_partition = now_utc.strftime("year=%Y/month=%m/day=%d")
 
@@ -489,7 +532,7 @@ class BronzeGovernanceManager:
             f"  [Bronze -> MinIO] Archived {len(files_to_upload)} {fmt_label} "
             f"[{source_tool}:{schema_profile}] file(s): {bronze_s3_uri}"
         )
-        return bronze_s3_uri
+        return bronze_s3_uri, batch_id
 
     def _append_manifest_record(self, **kwargs) -> None:
         kwargs["pipeline_version"] = self.pipeline_version
@@ -497,7 +540,62 @@ class BronzeGovernanceManager:
         df_record.coalesce(1).writeTo(self.manifest_table).append()
 
     # ------------------------------------------------------------------
-    # 4. CHÍNH SÁCH LƯU LOCAL 7 NGÀY GẦN NHẤT (HOT RETENTION)
+    # 4. SỔ CÁI LINEAGE XUYÊN TẦNG (BRONZE -> SILVER -> GOLD)
+    # ------------------------------------------------------------------
+    def get_latest_snapshot_id(self, namespace: str, table_name: str) -> Optional[int]:
+        """Lấy Snapshot ID mới nhất của một bảng Iceberg để lưu vết chính xác phiên bản dữ liệu."""
+        full_table = f"{self.catalog}.{namespace}.{table_name}"
+        if not self.spark.catalog.tableExists(full_table):
+            return None
+        snapshot_table = f'{self.catalog}.{namespace}."{table_name}$snapshots"'
+        rows = self.spark.sql(
+            f"SELECT snapshot_id FROM {snapshot_table} ORDER BY committed_at DESC LIMIT 1"
+        ).collect()
+        return int(rows[0]["snapshot_id"]) if rows else None
+
+    def record_pipeline_lineage(
+        self,
+        batch_id: str,
+        capture_source: str,
+        source_tool: str,
+        schema_profile: str,
+        silver_records: int,
+        gold_flow_features_records: int,
+        gold_window_metrics_records: int,
+        gold_fact_counts: Dict[str, int],
+        gold_dim_counts: Dict[str, int],
+        duration_seconds: float,
+    ) -> None:
+        """Ghi sổ cái đối soát số lượng bản ghi và snapshot xuyên suốt Bronze -> Silver -> Gold."""
+        now_utc = datetime.now(timezone.utc)
+        silver_snapshot_id = self.get_latest_snapshot_id("silver", "unified_flows")
+
+        record = {
+            "batch_id": batch_id,
+            "capture_source": capture_source,
+            "source_tool": source_tool,
+            "schema_profile": schema_profile,
+            "pipeline_version": self.pipeline_version,
+            "data_model_version": self.data_model_version,
+            "silver_snapshot_id": silver_snapshot_id,
+            "silver_records": int(silver_records),
+            "gold_flow_features_records": int(gold_flow_features_records),
+            "gold_window_metrics_records": int(gold_window_metrics_records),
+            "gold_fact_records_json": json.dumps(gold_fact_counts),
+            "gold_dim_records_json": json.dumps(gold_dim_counts),
+            "completed_at": now_utc,
+            "ingest_date": now_utc.strftime("%Y-%m-%d"),
+            "duration_seconds": round(float(duration_seconds), 2),
+        }
+        df_record = self.spark.createDataFrame([record], schema=PIPELINE_LINEAGE_SCHEMA)
+        df_record.coalesce(1).writeTo(self.lineage_table).append()
+        print(
+            f"  [Lineage -> Iceberg] Recorded end-to-end lineage for batch {batch_id[:8]}... "
+            f"(Silver snapshot: {silver_snapshot_id})"
+        )
+
+    # ------------------------------------------------------------------
+    # 5. CHÍNH SÁCH LƯU LOCAL 7 NGÀY GẦN NHẤT (HOT RETENTION)
     # ------------------------------------------------------------------
     def enforce_local_retention(self, bronze_base_dir: str, enable_local: bool = True) -> None:
         base_path = Path(bronze_base_dir)
