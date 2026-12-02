@@ -26,6 +26,30 @@ from pyspark.sql.types import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / "deploy" / ".env", override=False)
 
+PCAP_MAGIC_BYTES = {
+    b"\xd4\xc3\xb2\xa1",  # PCAP little-endian (microseconds)
+    b"\xa1\xb2\xc3\xd4",  # PCAP big-endian (microseconds)
+    b"\x4d\x3c\xb2\xa1",  # PCAP little-endian (nanoseconds)
+    b"\xa1\xb2\x3c\x4d",  # PCAP big-endian (nanoseconds)
+    b"\x0a\x0d\x0d\x0a",  # PCAPNG Section Header Block
+}
+
+DEFAULT_CIC_SIGNATURES = {
+    "flow id",
+    "source ip",
+    "src ip",
+    "destination ip",
+    "dst ip",
+    "flow duration",
+    "total fwd packets",
+    "tot fwd pkts",
+    "flow bytes/s",
+    "flow byts/s",
+    "fwd iat total",
+    "fwd iat tot",
+    "destination port",
+    "dst port",
+}
 
 MANIFEST_SCHEMA = StructType([
     StructField("batch_id", StringType(), False),
@@ -41,16 +65,66 @@ MANIFEST_SCHEMA = StructType([
     StructField("log_summary_json", StringType(), False),
     StructField("status", StringType(), False),
     StructField("error_message", StringType(), True),
+    StructField("source_tool", StringType(), True),
+    StructField("schema_profile", StringType(), True),
 ])
 
 
+def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_csv_set(val: Optional[str], default: List[str]) -> set:
+    if not val or not val.strip():
+        return set(default)
+    return {item.strip() for item in val.split(",") if item.strip()}
+
+
 def compute_sha256(file_path: str) -> str:
-    """Tính mã băm SHA-256 theo từng chunk 1MB để không tốn RAM với file PCAP lớn."""
+    """Tính mã băm SHA-256 theo từng chunk 1MB để không tốn RAM với file lớn."""
     sha256 = hashlib.sha256()
     with open(file_path, "rb") as f:
         for chunk in iter(lambda: f.read(1048576), b""):
             sha256.update(chunk)
     return sha256.hexdigest()
+
+
+def detect_input_source(file_path: str) -> Tuple[str, str]:
+    """
+    Nhận diện tự động công cụ nguồn và cấu trúc schema đầu vào (không phụ thuộc tên dataset):
+    - PCAP / PCAPNG -> ('zeek', 'zeek_conn')
+    - CSV CICFlowMeter có đủ IP -> ('cicflowmeter', 'cicflowmeter_full')
+    - CSV CICFlowMeter ẩn danh IP -> ('cicflowmeter', 'cicflowmeter_anonymized')
+    """
+    with open(file_path, "rb") as f:
+        magic = f.read(4)
+        if magic in PCAP_MAGIC_BYTES:
+            return ("zeek", "zeek_conn")
+
+        f.seek(0)
+        first_line = f.readline(65536).decode("ISO-8859-1", errors="ignore").lstrip("\ufeff").strip()
+
+    if "," not in first_line:
+        raise ValueError(f"Unsupported input format for '{file_path}': neither PCAP magic bytes nor valid CSV header.")
+
+    cols = {c.strip().lower() for c in first_line.split(",") if c.strip()}
+    env_sigs = {s.lower() for s in _parse_csv_set(os.getenv("CIC_SIGNATURE_FIELDS"), [])}
+    cic_signatures = DEFAULT_CIC_SIGNATURES.union(env_sigs)
+
+    if len(cols.intersection(cic_signatures)) < 4:
+        raise ValueError(
+            f"Unsupported CSV schema in '{os.path.basename(file_path)}': "
+            f"missing CICFlowMeter flow signature columns."
+        )
+
+    has_src_ip = bool(cols.intersection({"source ip", "src ip", "src_ip"}))
+    has_dst_ip = bool(cols.intersection({"destination ip", "dst ip", "dst_ip"}))
+
+    if has_src_ip and has_dst_ip:
+        return ("cicflowmeter", "cicflowmeter_full")
+    return ("cicflowmeter", "cicflowmeter_anonymized")
 
 
 def get_pipeline_version(project_root: Path) -> str:
@@ -66,18 +140,6 @@ def get_pipeline_version(project_root: Path) -> str:
     except Exception:
         pass
     return os.getenv("PIPELINE_VERSION", "unknown")
-
-
-def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
-    if val is None:
-        return default
-    return val.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _parse_csv_set(val: Optional[str], default: List[str]) -> set:
-    if not val or not val.strip():
-        return set(default)
-    return {item.strip() for item in val.split(",") if item.strip()}
 
 
 class BronzeGovernanceManager:
@@ -98,12 +160,10 @@ class BronzeGovernanceManager:
         self.catalog = catalog_name
         self.manifest_table = f"{self.catalog}.bronze.ingestion_manifest"
 
-        # Cấu hình lưu trữ & đường dẫn S3
         self.bucket_name = os.getenv("WAREHOUSE_BUCKET", "warehouse")
         self.bronze_prefix = os.getenv("BRONZE_PREFIX", "bronze").strip("/")
         self.quarantine_prefix = os.getenv("QUARANTINE_PREFIX", "quarantine").strip("/")
 
-        # Cấu hình nén & hiệu năng upload
         self.enable_gzip = (
             enable_gzip
             if enable_gzip is not None
@@ -114,7 +174,6 @@ class BronzeGovernanceManager:
             upload_workers if upload_workers is not None else int(os.getenv("BRONZE_UPLOAD_WORKERS", "4"))
         )
 
-        # Cấu hình vòng đời & kiểm tra chất lượng đầu vào
         self.retention_days = (
             retention_days if retention_days is not None else int(os.getenv("BRONZE_LOCAL_RETENTION_DAYS", "7"))
         )
@@ -127,6 +186,10 @@ class BronzeGovernanceManager:
             set(required_core_fields)
             if required_core_fields is not None
             else _parse_csv_set(os.getenv("BRONZE_REQUIRED_CORE_FIELDS"), ["ts", "uid"])
+        )
+        self.cic_signature_fields = _parse_csv_set(
+            os.getenv("CIC_SIGNATURE_FIELDS"),
+            ["flow duration", "total fwd packets", "destination port"],
         )
         self.pipeline_version = get_pipeline_version(project_root)
 
@@ -154,15 +217,23 @@ class BronzeGovernanceManager:
                 .partitionedBy(F.col("ingest_date"))
                 .create()
             )
+        else:
+            existing_cols = {f.name for f in self.spark.table(self.manifest_table).schema.fields}
+            missing_cols = [
+                f"{field.name} {field.dataType.simpleString()}"
+                for field in MANIFEST_SCHEMA.fields
+                if field.name not in existing_cols
+            ]
+            if missing_cols:
+                self.spark.sql(f"ALTER TABLE {self.manifest_table} ADD COLUMNS ({', '.join(missing_cols)})")
 
     # ------------------------------------------------------------------
     # 1. CHỐNG NẠP TRÙNG DỮ LIỆU (IDEMPOTENCY)
     # ------------------------------------------------------------------
-    def check_duplicate(self, pcap_sha256: str) -> Optional[Dict[str, str]]:
-        """Kiểm tra xem file PCAP (theo SHA-256) đã được nạp thành công trước đó chưa."""
+    def check_duplicate(self, file_sha256: str) -> Optional[Dict[str, str]]:
         rows = (
             self.spark.table(self.manifest_table)
-            .filter((F.col("pcap_sha256") == pcap_sha256) & (F.col("status") == "SUCCESS"))
+            .filter((F.col("pcap_sha256") == file_sha256) & (F.col("status") == "SUCCESS"))
             .select("batch_id", "ingested_at", "bronze_s3_uri")
             .limit(1)
             .collect()
@@ -179,12 +250,6 @@ class BronzeGovernanceManager:
     # 2. KIỂM TRA CHẤT LƯỢNG ĐẦU VÀO TỐI THIỂU (SANITY CHECK)
     # ------------------------------------------------------------------
     def validate_bronze_logs(self, local_bronze_dir: str) -> Tuple[bool, Dict[str, int], Optional[str]]:
-        """
-        Kiểm tra tính toàn vẹn vật lý của log Zeek trước khi đưa vào Lakehouse:
-        - Tồn tại ít nhất 1 file .log khác rỗng và đủ các file trong self.mandatory_logs
-        - Mọi dòng đều parse được JSON (không bị cắt cụt giữa chừng)
-        - Các file log bắt buộc có đủ các trường trong self.required_core_fields
-        """
         log_files = sorted(Path(local_bronze_dir).glob("*.log"))
         non_empty_logs = [f for f in log_files if f.stat().st_size > 0]
 
@@ -226,6 +291,38 @@ class BronzeGovernanceManager:
 
         return True, record_counts, None
 
+    def validate_bronze_csv(self, csv_path: str) -> Tuple[bool, Dict[str, int], Optional[str]]:
+        """Kiểm tra tính toàn vẹn của tệp CSV CICFlowMeter trước khi đưa vào Lakehouse."""
+        path_obj = Path(csv_path)
+        if not path_obj.exists() or path_obj.stat().st_size == 0:
+            return False, {}, "Input CSV file is missing or empty."
+
+        try:
+            row_count = 0
+            with open(path_obj, "r", encoding="ISO-8859-1", errors="replace") as f:
+                header_line = f.readline().lstrip("\ufeff").strip()
+                if not header_line or "," not in header_line:
+                    return False, {}, "CSV file has missing or malformed header."
+
+                header_cols = {c.strip().lower() for c in header_line.split(",") if c.strip()}
+                normalized_sigs = {s.lower() for s in self.cic_signature_fields}
+                if not normalized_sigs.issubset(header_cols):
+                    missing = sorted(normalized_sigs - header_cols)
+                    return False, {}, f"CSV missing required CICFlowMeter signature fields: {missing}"
+
+                first_col_name = header_line.split(",")[0].strip()
+                for line in f:
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith(f"{first_col_name},"):
+                        continue
+                    row_count += 1
+
+            if row_count == 0:
+                return False, {}, "CSV file contains 0 valid flow records."
+            return True, {path_obj.name: row_count}, None
+        except Exception as exc:
+            return False, {}, f"Failed to read CSV file {path_obj.name}: {exc}"
+
     # ------------------------------------------------------------------
     # 3. NÉN GZIP MỨC NHẸ & ĐẨY APPEND-ONLY THEO HIVE-STYLE LÊN MINIO
     # ------------------------------------------------------------------
@@ -235,14 +332,14 @@ class BronzeGovernanceManager:
 
     def _compress_and_upload_file(
         self,
-        log_path: Path,
+        file_path: Path,
         s3_prefix: str,
         s3_metadata: Dict[str, str],
     ) -> str:
         if self.enable_gzip:
-            gz_path = log_path.with_suffix(".log.gz")
+            gz_path = file_path.parent / f"{file_path.name}.gz"
             try:
-                with open(log_path, "rb") as f_in, gzip.open(gz_path, "wb", compresslevel=self.gzip_level) as f_out:
+                with open(file_path, "rb") as f_in, gzip.open(gz_path, "wb", compresslevel=self.gzip_level) as f_out:
                     shutil.copyfileobj(f_in, f_out, length=65536)
 
                 s3_key = f"{s3_prefix}/{gz_path.name}"
@@ -261,9 +358,9 @@ class BronzeGovernanceManager:
                 if gz_path.exists():
                     gz_path.unlink()
         else:
-            s3_key = f"{s3_prefix}/{log_path.name}"
+            s3_key = f"{s3_prefix}/{file_path.name}"
             self.s3_client.upload_file(
-                Filename=str(log_path),
+                Filename=str(file_path),
                 Bucket=self.bucket_name,
                 Key=s3_key,
                 ExtraArgs={
@@ -280,10 +377,12 @@ class BronzeGovernanceManager:
         pcap_stem: str,
         zeek_filter_path: str,
         pcap_sha256: str,
+        source_tool: str = "zeek",
+        schema_profile: str = "zeek_conn",
     ) -> str:
         """
         Kiểm tra chất lượng, nén Gzip mức nhẹ (nếu bật), đẩy Append-Only lên MinIO theo Hive-style
-        (year=YYYY/month=MM/day=DD) và ghi lại toàn bộ Data Lineage vào Iceberg.
+        và ghi lại Data Lineage vào Iceberg cho cả luồng Zeek (.log) và CICFlowMeter (.csv).
         """
         now_utc = datetime.now(timezone.utc)
         batch_id = str(uuid.uuid4())
@@ -292,20 +391,36 @@ class BronzeGovernanceManager:
 
         file_size = os.path.getsize(pcap_path)
         source_file = os.path.basename(pcap_path)
-        zeek_filter_sha256 = compute_sha256(zeek_filter_path) if os.path.exists(zeek_filter_path) else "none"
+        zeek_filter_sha256 = (
+            compute_sha256(zeek_filter_path)
+            if (source_tool == "zeek" and os.path.exists(zeek_filter_path))
+            else "none"
+        )
 
-        # Bước A: Kiểm tra chất lượng đầu vào tối thiểu
-        is_valid, record_counts, err_msg = self.validate_bronze_logs(local_bronze_dir)
+        # Bước A: Kiểm tra chất lượng theo từng công cụ nguồn
+        if source_tool == "cicflowmeter":
+            is_valid, record_counts, err_msg = self.validate_bronze_csv(pcap_path)
+            files_to_upload = [Path(pcap_path)] if is_valid else []
+        else:
+            is_valid, record_counts, err_msg = self.validate_bronze_logs(local_bronze_dir)
+            files_to_upload = [f for f in Path(local_bronze_dir).glob("*.log") if f.stat().st_size > 0] if is_valid else []
 
         if not is_valid:
-            quarantine_target = f"{self.quarantine_prefix}/{hive_partition}/{pcap_stem}__{batch_id[:8]}"
-            for f in Path(local_bronze_dir).glob("*.log"):
-                if f.stat().st_size > 0:
-                    self.s3_client.upload_file(
-                        str(f),
-                        self.bucket_name,
-                        f"{quarantine_target}/{f.name}",
-                    )
+            quarantine_target = f"{self.quarantine_prefix}/{source_tool}/{hive_partition}/{pcap_stem}__{batch_id[:8]}"
+            if source_tool == "cicflowmeter" and os.path.exists(pcap_path):
+                self.s3_client.upload_file(
+                    pcap_path,
+                    self.bucket_name,
+                    f"{quarantine_target}/{source_file}",
+                )
+            else:
+                for f in Path(local_bronze_dir).glob("*.log"):
+                    if f.stat().st_size > 0:
+                        self.s3_client.upload_file(
+                            str(f),
+                            self.bucket_name,
+                            f"{quarantine_target}/{f.name}",
+                        )
             quarantine_uri = f"s3a://{self.bucket_name}/{quarantine_target}"
             self._append_manifest_record(
                 batch_id=batch_id,
@@ -320,35 +435,38 @@ class BronzeGovernanceManager:
                 log_summary_json=json.dumps(record_counts),
                 status="QUARANTINED",
                 error_message=err_msg,
+                source_tool=source_tool,
+                schema_profile=schema_profile,
             )
             shutil.rmtree(local_bronze_dir, ignore_errors=True)
             raise ValueError(f"[Bronze Quarantine] Batch {batch_id} rejected: {err_msg} (Moved to {quarantine_uri})")
 
-        # Bước B: Đảm bảo Append-Only tuyệt đối (không bao giờ ghi đè prefix cũ trên MinIO)
-        base_prefix = f"{self.bronze_prefix}/{hive_partition}/{pcap_stem}"
+        # Bước B: Đảm bảo Append-Only tuyệt đối trên MinIO
+        base_prefix = f"{self.bronze_prefix}/{source_tool}/{hive_partition}/{pcap_stem}"
         target_prefix = f"{base_prefix}__{batch_id[:8]}" if self._prefix_exists(base_prefix) else base_prefix
 
         s3_metadata = {
             "batch-id": batch_id,
-            "pcap-sha256": pcap_sha256,
+            "file-sha256": pcap_sha256,
             "source-file": source_file,
+            "source-tool": source_tool,
+            "schema-profile": schema_profile,
             "zeek-filter-sha256": zeek_filter_sha256,
             "pipeline-version": self.pipeline_version,
             "ingested-at": now_utc.isoformat(),
         }
 
-        non_empty_logs = [f for f in Path(local_bronze_dir).glob("*.log") if f.stat().st_size > 0]
         with ThreadPoolExecutor(max_workers=self.upload_workers) as executor:
             futures = [
-                executor.submit(self._compress_and_upload_file, log_file, target_prefix, s3_metadata)
-                for log_file in non_empty_logs
+                executor.submit(self._compress_and_upload_file, file_obj, target_prefix, s3_metadata)
+                for file_obj in files_to_upload
             ]
             for fut in futures:
                 fut.result()
 
         bronze_s3_uri = f"s3a://{self.bucket_name}/{target_prefix}"
 
-        # Bước C: Ghi nhận Data Lineage (Append-Only vào Iceberg)
+        # Bước C: Ghi nhận Data Lineage vào Iceberg
         self._append_manifest_record(
             batch_id=batch_id,
             pcap_sha256=pcap_sha256,
@@ -362,10 +480,15 @@ class BronzeGovernanceManager:
             log_summary_json=json.dumps(record_counts),
             status="SUCCESS",
             error_message=None,
+            source_tool=source_tool,
+            schema_profile=schema_profile,
         )
 
         fmt_label = "Gzip" if self.enable_gzip else "raw"
-        print(f"  [Bronze -> MinIO] Archived {len(non_empty_logs)} {fmt_label} logs (Append-Only): {bronze_s3_uri}")
+        print(
+            f"  [Bronze -> MinIO] Archived {len(files_to_upload)} {fmt_label} "
+            f"[{source_tool}:{schema_profile}] file(s): {bronze_s3_uri}"
+        )
         return bronze_s3_uri
 
     def _append_manifest_record(self, **kwargs) -> None:
@@ -377,10 +500,6 @@ class BronzeGovernanceManager:
     # 4. CHÍNH SÁCH LƯU LOCAL 7 NGÀY GẦN NHẤT (HOT RETENTION)
     # ------------------------------------------------------------------
     def enforce_local_retention(self, bronze_base_dir: str, enable_local: bool = True) -> None:
-        """
-        Nếu ENABLE_LOCAL_STORAGE=false: xóa toàn bộ local bronze.
-        Nếu ENABLE_LOCAL_STORAGE=true: chỉ giữ lại các thư mục con trong N ngày gần nhất.
-        """
         base_path = Path(bronze_base_dir)
         if not base_path.exists():
             return

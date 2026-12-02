@@ -58,6 +58,17 @@ class MedallionStorageManager:
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.silver")
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.gold")
 
+    def _sync_iceberg_schema(self, full_table: str, df: DataFrame) -> None:
+        """Tự động bổ sung cột mới vào bảng Iceberg hiện có nếu schema mở rộng."""
+        existing_cols = {f.name for f in self.spark.table(full_table).schema.fields}
+        missing_cols = [
+            f"{field.name} {field.dataType.simpleString()}"
+            for field in df.schema.fields
+            if field.name not in existing_cols
+        ]
+        if missing_cols:
+            self.spark.sql(f"ALTER TABLE {full_table} ADD COLUMNS ({', '.join(missing_cols)})")
+
     def _write_local(self, df: DataFrame, output_path: str) -> None:
         if not self.enable_local:
             return
@@ -90,35 +101,25 @@ class MedallionStorageManager:
         mode: Optional[str] = None,
         partition_cols: Optional[List[str]] = None,
     ) -> None:
-        """
-        Ghi bảng Apache Iceberg v2 với cấu hình tối ưu hiệu năng truy vấn Trino/Spark.
-        """
         if not self.enable_lakehouse:
             return
 
         full_table = f"{self.catalog}.{namespace}.{table_name}"
         write_mode = mode or self.lakehouse_mode
 
-        # Gom về 1 partition khi ghi batch nhỏ để tránh sinh nhiều file Parquet vụn (Small File Problem)
         df_to_write = df.coalesce(1)
 
         writer = (
             df_to_write.writeTo(full_table)
-            # Nâng cấp lên Iceberg Table Format v2
             .tableProperty("format-version", "2")
-            # Nén Parquet bằng ZSTD: tỷ lệ nén cao hơn Snappy và giải nén rất nhanh trên Trino
             .tableProperty("write.format.default", "parquet")
             .tableProperty("write.parquet.compression-codec", "zstd")
-            # Kích thước file mục tiêu 128 MB khi chạy compaction
             .tableProperty("write.target-file-size-bytes", "134217728")
-            # Thu thập thống kê min/max cho mọi cột (cắt 16 ký tự đầu với chuỗi) để đẩy bộ lọc WHERE xuống tầng file
             .tableProperty("write.metadata.metrics.default", "truncate(16)")
-            # Tự động dọn dẹp các file metadata.json cũ sau mỗi lần commit
             .tableProperty("write.metadata.delete-after-commit.enabled", "true")
             .tableProperty("write.metadata.previous-versions-max", "3")
         )
 
-        # Áp dụng Partition Pruning nếu bảng có khai báo cột phân vùng
         if partition_cols:
             valid_cols = [F.col(c) for c in partition_cols if c in df.columns]
             if valid_cols:
@@ -129,6 +130,7 @@ class MedallionStorageManager:
         elif write_mode == "overwrite":
             writer.createOrReplace()
         else:
+            self._sync_iceberg_schema(full_table, df_to_write)
             writer.append()
 
         print(f"  [Lakehouse -> Iceberg] Committed ({write_mode}): {full_table}")
