@@ -174,7 +174,13 @@ class MedallionStorageManager:
         fs_dir = os.path.join(feature_store_base_dir, self.pcap_stem)
 
         self._write_local(df_flow_features, os.path.join(fs_dir, "flow_features"))
-        self._write_iceberg(df_flow_features, "gold", "flow_features")
+        self._write_iceberg(
+            df_flow_features,
+            "gold",
+            "flow_features",
+            partition_cols=["capture_source"],
+            replace_partition=self.force_reingest,
+        )
 
         self._write_local(df_window_metrics, os.path.join(fs_dir, "window_metrics"))
         self._write_iceberg(
@@ -216,11 +222,16 @@ class MedallionStorageManager:
                 self._write_iceberg(df_dim, "gold", name, mode="overwrite")
 
         for name, df_fact in facts.items():
-            self._write_local(df_fact, os.path.join(dw_dir, name))
-            self._write_iceberg(
-                df_fact,
-                "gold",
-                name,
-                partition_cols=["capture_source"],
-                replace_partition=self.force_reingest,
-            )
+         self._write_local(df_fact, os.path.join(dw_dir, name))
+         fact_partitions = (
+             ["capture_source", "traffic_direction"]
+             if "traffic_direction" in df_fact.columns
+             else ["capture_source"]
+         )
+         self._write_iceberg(
+             df_fact,
+             "gold",
+             name,
+             partition_cols=fact_partitions,
+             replace_partition=self.force_reingest,
+         )
