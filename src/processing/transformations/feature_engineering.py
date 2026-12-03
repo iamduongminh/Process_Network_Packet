@@ -1,0 +1,188 @@
+import pyspark.sql.functions as F
+from pyspark.sql import DataFrame
+from pyspark.sql.window import Window
+
+
+def build_flow_features(df_silver: DataFrame) -> DataFrame:
+    """
+    Trích xuất vector đặc trưng cấp độ luồng (Flow-Level Feature Store: gold.flow_features).
+    Tuân thủ chuẩn Feature Store:
+      - Entity Key: uid
+      - Event Timestamp: event_time
+      - Feature Columns: Đặc trưng tỷ lệ, log-scale, hành vi L4/L7 và ngữ cảnh trượt 60s theo orig_h
+      - Lineage Metadata: capture_source, batch_id, pipeline_version
+    """
+    orig_bytes = F.coalesce(F.col("orig_bytes"), F.lit(0)).cast("double")
+    resp_bytes = F.coalesce(F.col("resp_bytes"), F.lit(0)).cast("double")
+    orig_pkts = F.coalesce(F.col("orig_pkts"), F.lit(0)).cast("double")
+    resp_pkts = F.coalesce(F.col("resp_pkts"), F.lit(0)).cast("double")
+    missed_bytes = F.coalesce(F.col("missed_bytes"), F.lit(0)).cast("double")
+    duration = F.greatest(F.coalesce(F.col("duration"), F.lit(0.0)).cast("double"), F.lit(0.0))
+
+    total_bytes = orig_bytes + resp_bytes
+    total_pkts = orig_pkts + resp_pkts
+    safe_duration = F.greatest(duration, F.lit(1e-6))
+
+    # Cửa sổ trượt 60 giây theo IP nguồn để bắt hành vi quét cổng / tấn công vét cạn
+    w_host_60s = (
+        Window.partitionBy("orig_h")
+        .orderBy(F.col("event_time").cast("long"))
+        .rangeBetween(-60, 0)
+    )
+
+    dns_cnt = F.coalesce(F.col("dns_query_count"), F.lit(0))
+    http_cnt = F.coalesce(F.col("http_req_count"), F.lit(0))
+    ssl_sni = F.coalesce(F.col("ssl_has_sni"), F.lit(0))
+    smb_cnt = F.coalesce(F.col("smb_file_ops_count"), F.lit(0))
+    krb_cnt = F.coalesce(F.col("krb_req_count"), F.lit(0))
+    ntlm_cnt = F.coalesce(F.col("ntlm_auth_count"), F.lit(0))
+
+    l7_depth = (
+        F.when(dns_cnt > 0, 1).otherwise(0)
+        + F.when(http_cnt > 0, 1).otherwise(0)
+        + F.when(ssl_sni > 0, 1).otherwise(0)
+        + F.when(smb_cnt > 0, 1).otherwise(0)
+        + F.when(krb_cnt > 0, 1).otherwise(0)
+        + F.when(ntlm_cnt > 0, 1).otherwise(0)
+    )
+
+    l7_errors = (
+        F.coalesce(F.col("is_dns_error"), F.lit(0))
+        + F.coalesce(F.col("is_http_error"), F.lit(0))
+        + F.coalesce(F.col("is_ssl_cert_invalid"), F.lit(0))
+        + F.coalesce(F.col("is_krb_failed"), F.lit(0))
+        + F.coalesce(F.col("is_ntlm_failed"), F.lit(0))
+    )
+
+    df_features = (
+        df_silver
+        # 1. Đặc trưng tỷ lệ & hình thái luồng
+        .withColumn("feat_total_bytes", total_bytes)
+        .withColumn("feat_total_pkts", total_pkts)
+        .withColumn("feat_byte_asymmetry_ratio", (orig_bytes - resp_bytes) / (total_bytes + F.lit(1.0)))
+        .withColumn("feat_pkt_asymmetry_ratio", (orig_pkts - resp_pkts) / (total_pkts + F.lit(1.0)))
+        .withColumn("feat_orig_to_resp_byte_ratio", orig_bytes / (resp_bytes + F.lit(1.0)))
+        .withColumn("feat_orig_to_resp_pkt_ratio", orig_pkts / (resp_pkts + F.lit(1.0)))
+        .withColumn("feat_orig_bytes_per_pkt", orig_bytes / (orig_pkts + F.lit(1.0)))
+        .withColumn("feat_resp_bytes_per_pkt", resp_bytes / (resp_pkts + F.lit(1.0)))
+        .withColumn("feat_missed_bytes_ratio", missed_bytes / (total_bytes + F.lit(1.0)))
+        # 2. Biến đổi Log-scale giảm lệch phân phối đuôi dài (DDoS / Data Exfiltration)
+        .withColumn("feat_log_duration", F.log1p(duration))
+        .withColumn("feat_log_orig_bytes", F.log1p(F.greatest(orig_bytes, F.lit(0.0))))
+        .withColumn("feat_log_resp_bytes", F.log1p(F.greatest(resp_bytes, F.lit(0.0))))
+        .withColumn("feat_log_orig_pkts", F.log1p(F.greatest(orig_pkts, F.lit(0.0))))
+        .withColumn("feat_log_resp_pkts", F.log1p(F.greatest(resp_pkts, F.lit(0.0))))
+        # 3. Tốc độ & thông lượng
+        .withColumn("feat_orig_byte_rate", orig_bytes / safe_duration)
+        .withColumn("feat_resp_byte_rate", resp_bytes / safe_duration)
+        .withColumn("feat_total_pkt_rate", total_pkts / safe_duration)
+        # 4. Mã hóa hành vi giao thức L4 & L7
+        .withColumn("feat_is_tcp", F.when(F.col("proto") == "tcp", 1).otherwise(0))
+        .withColumn("feat_is_udp", F.when(F.col("proto") == "udp", 1).otherwise(0))
+        .withColumn("feat_is_icmp", F.when(F.col("proto") == "icmp", 1).otherwise(0))
+        .withColumn("feat_is_conn_failed", F.coalesce(F.col("is_conn_failed"), F.lit(0)))
+        .withColumn("feat_is_established_sf", F.when(F.col("conn_state") == "SF", 1).otherwise(0))
+        .withColumn("feat_is_privileged_resp_port", F.when(F.col("resp_p") < 1024, 1).otherwise(0))
+        .withColumn("feat_is_ephemeral_orig_port", F.when(F.col("orig_p") >= 49152, 1).otherwise(0))
+        .withColumn("feat_l7_active_protocols", l7_depth)
+        .withColumn("feat_l7_total_errors", l7_errors)
+        # 5. Đặc trưng ngữ cảnh trượt 60s trên từng IP nguồn
+        .withColumn("feat_src_flows_60s", F.count("uid").over(w_host_60s))
+        .withColumn("feat_src_unique_dst_ports_60s", F.size(F.collect_set("resp_p").over(w_host_60s)))
+        .withColumn("feat_src_unique_dst_ips_60s", F.size(F.collect_set("resp_h").over(w_host_60s)))
+        .withColumn(
+            "feat_src_failed_conn_ratio_60s",
+            F.avg(F.coalesce(F.col("is_conn_failed"), F.lit(0)).cast("double")).over(w_host_60s),
+        )
+        .withColumn("feat_src_total_bytes_60s", F.sum(total_bytes).over(w_host_60s))
+    )
+
+    feature_cols = [c for c in df_features.columns if c.startswith("feat_")]
+    l7_raw_cols = [
+        "dns_query_count", "is_dns_error", "dns_max_query_len",
+        "http_req_count", "is_http_error", "http_max_uri_len",
+        "is_obsolete_tls", "ssl_has_sni", "is_ssl_cert_invalid",
+        "smb_file_ops_count", "smb_total_file_bytes", "smb_has_modify_op",
+        "krb_req_count", "is_krb_failed", "ntlm_auth_count", "is_ntlm_failed",
+    ]
+    existing_l7_cols = [c for c in l7_raw_cols if c in df_features.columns]
+
+    select_cols = (
+        ["uid", "event_time", "orig_p", "resp_p"]
+        + feature_cols
+        + existing_l7_cols
+        + ["capture_source", "batch_id", "pipeline_version"]
+    )
+    return df_features.select(*select_cols)
+
+
+def build_window_features(df_silver: DataFrame, window_duration: str = "1 minute") -> DataFrame:
+    """
+    Trích xuất đặc trưng tổng hợp theo cửa sổ thời gian & IP nguồn (Window-Level Feature Store: gold.window_metrics),
+    bao gồm Shannon Entropy của cổng đích để phát hiện PortScan / DDoS.
+    """
+    df_with_win = df_silver.withColumn("time_window", F.window("event_time", window_duration))
+
+    # Tính Shannon Entropy của cổng đích trong từng (time_window, orig_h) bằng SQL thuần
+    port_counts = (
+        df_with_win.groupBy("time_window", "orig_h", "resp_p")
+        .agg(F.count("uid").alias("port_flow_cnt"))
+    )
+    w_win_host = Window.partitionBy("time_window", "orig_h")
+    port_entropy_df = (
+        port_counts
+        .withColumn("total_host_flows", F.sum("port_flow_cnt").over(w_win_host))
+        .withColumn("p_port", F.col("port_flow_cnt") / F.col("total_host_flows"))
+        .groupBy("time_window", "orig_h")
+        .agg(
+            (-F.sum(F.col("p_port") * F.log2(F.col("p_port")))).alias("win_dst_port_entropy")
+        )
+    )
+
+    agg_df = (
+        df_with_win.groupBy("time_window", "orig_h")
+        .agg(
+            F.count("uid").alias("win_flow_count"),
+            F.countDistinct("resp_h").alias("win_unique_dst_ips"),
+            F.countDistinct("resp_p").alias("win_unique_dst_ports"),
+            F.sum(F.coalesce(F.col("orig_bytes"), F.lit(0))).alias("win_total_orig_bytes"),
+            F.sum(F.coalesce(F.col("resp_bytes"), F.lit(0))).alias("win_total_resp_bytes"),
+            F.sum(F.coalesce(F.col("orig_pkts"), F.lit(0))).alias("win_total_orig_pkts"),
+            F.sum(F.coalesce(F.col("resp_pkts"), F.lit(0))).alias("win_total_resp_pkts"),
+            F.avg(F.coalesce(F.col("duration"), F.lit(0.0))).alias("win_avg_duration"),
+            F.stddev_pop(F.coalesce(F.col("duration"), F.lit(0.0))).alias("win_std_duration"),
+            F.sum(F.coalesce(F.col("is_conn_failed"), F.lit(0))).alias("win_failed_conn_count"),
+            F.avg(F.coalesce(F.col("is_conn_failed"), F.lit(0)).cast("double")).alias("win_failed_conn_ratio"),
+            F.sum(F.coalesce(F.col("dns_query_count"), F.lit(0))).alias("win_dns_queries"),
+            F.sum(F.coalesce(F.col("is_dns_error"), F.lit(0))).alias("win_dns_errors"),
+            F.sum(F.coalesce(F.col("http_req_count"), F.lit(0))).alias("win_http_reqs"),
+            F.sum(F.coalesce(F.col("is_http_error"), F.lit(0))).alias("win_http_errors"),
+            F.sum(F.coalesce(F.col("is_krb_failed"), F.lit(0)) + F.coalesce(F.col("is_ntlm_failed"), F.lit(0))).alias("win_auth_failures"),
+        )
+    )
+
+    return (
+        agg_df.join(port_entropy_df, on=["time_window", "orig_h"], how="left")
+        .select(
+            F.col("time_window.start").alias("window_start"),
+            F.col("time_window.end").alias("window_end"),
+            F.col("orig_h"),
+            F.col("win_flow_count"),
+            F.col("win_unique_dst_ips"),
+            F.col("win_unique_dst_ports"),
+            F.coalesce(F.col("win_dst_port_entropy"), F.lit(0.0)).alias("win_dst_port_entropy"),
+            F.col("win_total_orig_bytes"),
+            F.col("win_total_resp_bytes"),
+            F.col("win_total_orig_pkts"),
+            F.col("win_total_resp_pkts"),
+            F.col("win_avg_duration"),
+            F.coalesce(F.col("win_std_duration"), F.lit(0.0)).alias("win_std_duration"),
+            F.col("win_failed_conn_count"),
+            F.col("win_failed_conn_ratio"),
+            F.col("win_dns_queries"),
+            F.col("win_dns_errors"),
+            F.col("win_http_reqs"),
+            F.col("win_http_errors"),
+            F.col("win_auth_failures"),
+        )
+    )

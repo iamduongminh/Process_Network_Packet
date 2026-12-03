@@ -35,23 +35,6 @@ PCAP_MAGIC_BYTES = {
     b"\x0a\x0d\x0d\x0a",  # PCAPNG Section Header Block
 }
 
-DEFAULT_CIC_SIGNATURES = {
-    "flow id",
-    "source ip",
-    "src ip",
-    "destination ip",
-    "dst ip",
-    "flow duration",
-    "total fwd packets",
-    "tot fwd pkts",
-    "flow bytes/s",
-    "flow byts/s",
-    "fwd iat total",
-    "fwd iat tot",
-    "destination port",
-    "dst port",
-}
-
 MANIFEST_SCHEMA = StructType([
     StructField("batch_id", StringType(), False),
     StructField("pcap_sha256", StringType(), False),
@@ -102,7 +85,7 @@ def _parse_csv_set(val: Optional[str], default: List[str]) -> set:
 
 
 def compute_sha256(file_path: str) -> str:
-    """Tính mã băm SHA-256 theo từng chunk 1MB để không tốn RAM với file lớn."""
+    """Tính mã băm SHA-256 theo từng chunk 1MB để không tốn RAM với file PCAP lớn."""
     sha256 = hashlib.sha256()
     with open(file_path, "rb") as f:
         for chunk in iter(lambda: f.read(1048576), b""):
@@ -110,40 +93,26 @@ def compute_sha256(file_path: str) -> str:
     return sha256.hexdigest()
 
 
-def detect_input_source(file_path: str) -> Tuple[str, str]:
+def validate_pcap_file(file_path: str) -> Tuple[str, str]:
     """
-    Nhận diện tự động công cụ nguồn và cấu trúc schema đầu vào (không phụ thuộc tên dataset):
-    - PCAP / PCAPNG -> ('zeek', 'zeek_conn')
-    - CSV CICFlowMeter có đủ IP -> ('cicflowmeter', 'cicflowmeter_full')
-    - CSV CICFlowMeter ẩn danh IP -> ('cicflowmeter', 'cicflowmeter_anonymized')
+    Xác thực tệp đầu vào là định dạng PCAP hoặc PCAPNG hợp lệ qua 4 byte đầu (Magic Bytes).
+    Trả về ('zeek', 'pcap') hoặc ('zeek', 'pcapng').
     """
+    path_obj = Path(file_path)
+    if not path_obj.exists() or path_obj.stat().st_size < 24:
+        raise ValueError(f"Invalid or empty PCAP file: '{file_path}'")
+
     with open(file_path, "rb") as f:
         magic = f.read(4)
-        if magic in PCAP_MAGIC_BYTES:
-            return ("zeek", "zeek_conn")
 
-        f.seek(0)
-        first_line = f.readline(65536).decode("ISO-8859-1", errors="ignore").lstrip("\ufeff").strip()
-
-    if "," not in first_line:
-        raise ValueError(f"Unsupported input format for '{file_path}': neither PCAP magic bytes nor valid CSV header.")
-
-    cols = {c.strip().lower() for c in first_line.split(",") if c.strip()}
-    env_sigs = {s.lower() for s in _parse_csv_set(os.getenv("CIC_SIGNATURE_FIELDS"), [])}
-    cic_signatures = DEFAULT_CIC_SIGNATURES.union(env_sigs)
-
-    if len(cols.intersection(cic_signatures)) < 4:
+    if magic not in PCAP_MAGIC_BYTES:
         raise ValueError(
-            f"Unsupported CSV schema in '{os.path.basename(file_path)}': "
-            f"missing CICFlowMeter flow signature columns."
+            f"Unsupported input format for '{path_obj.name}': "
+            f"only PCAP/PCAPNG binary captures are accepted (magic={magic.hex()})."
         )
 
-    has_src_ip = bool(cols.intersection({"source ip", "src ip", "src_ip"}))
-    has_dst_ip = bool(cols.intersection({"destination ip", "dst ip", "dst_ip"}))
-
-    if has_src_ip and has_dst_ip:
-        return ("cicflowmeter", "cicflowmeter_full")
-    return ("cicflowmeter", "cicflowmeter_anonymized")
+    profile = "pcapng" if magic == b"\x0a\x0d\x0d\x0a" else "pcap"
+    return ("zeek", profile)
 
 
 def get_pipeline_version(project_root: Path) -> str:
@@ -208,10 +177,6 @@ class BronzeGovernanceManager:
             if required_core_fields is not None
             else _parse_csv_set(os.getenv("BRONZE_REQUIRED_CORE_FIELDS"), ["ts", "uid"])
         )
-        self.cic_signature_fields = _parse_csv_set(
-            os.getenv("CIC_SIGNATURE_FIELDS"),
-            ["flow duration", "total fwd packets", "destination port"],
-        )
         self.pipeline_version = get_pipeline_version(project_root)
 
         self.s3_client = boto3.client(
@@ -268,13 +233,10 @@ class BronzeGovernanceManager:
         else:
             self._sync_table_schema(self.lineage_table, PIPELINE_LINEAGE_SCHEMA)
 
-    # ------------------------------------------------------------------
-    # 1. CHỐNG NẠP TRÙNG DỮ LIỆU (IDEMPOTENCY)
-    # ------------------------------------------------------------------
-    def check_duplicate(self, file_sha256: str) -> Optional[Dict[str, str]]:
+    def check_duplicate(self, pcap_sha256: str) -> Optional[Dict[str, str]]:
         rows = (
             self.spark.table(self.manifest_table)
-            .filter((F.col("pcap_sha256") == file_sha256) & (F.col("status") == "SUCCESS"))
+            .filter((F.col("pcap_sha256") == pcap_sha256) & (F.col("status") == "SUCCESS"))
             .select("batch_id", "ingested_at", "bronze_s3_uri")
             .limit(1)
             .collect()
@@ -287,9 +249,6 @@ class BronzeGovernanceManager:
             }
         return None
 
-    # ------------------------------------------------------------------
-    # 2. KIỂM TRA CHẤT LƯỢNG ĐẦU VÀO TỐI THIỂU (SANITY CHECK)
-    # ------------------------------------------------------------------
     def validate_bronze_logs(self, local_bronze_dir: str) -> Tuple[bool, Dict[str, int], Optional[str]]:
         log_files = sorted(Path(local_bronze_dir).glob("*.log"))
         non_empty_logs = [f for f in log_files if f.stat().st_size > 0]
@@ -332,41 +291,6 @@ class BronzeGovernanceManager:
 
         return True, record_counts, None
 
-    def validate_bronze_csv(self, csv_path: str) -> Tuple[bool, Dict[str, int], Optional[str]]:
-        """Kiểm tra tính toàn vẹn của tệp CSV CICFlowMeter trước khi đưa vào Lakehouse."""
-        path_obj = Path(csv_path)
-        if not path_obj.exists() or path_obj.stat().st_size == 0:
-            return False, {}, "Input CSV file is missing or empty."
-
-        try:
-            row_count = 0
-            with open(path_obj, "r", encoding="ISO-8859-1", errors="replace") as f:
-                header_line = f.readline().lstrip("\ufeff").strip()
-                if not header_line or "," not in header_line:
-                    return False, {}, "CSV file has missing or malformed header."
-
-                header_cols = {c.strip().lower() for c in header_line.split(",") if c.strip()}
-                normalized_sigs = {s.lower() for s in self.cic_signature_fields}
-                if not normalized_sigs.issubset(header_cols):
-                    missing = sorted(normalized_sigs - header_cols)
-                    return False, {}, f"CSV missing required CICFlowMeter signature fields: {missing}"
-
-                first_col_name = header_line.split(",")[0].strip()
-                for line in f:
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith(f"{first_col_name},"):
-                        continue
-                    row_count += 1
-
-            if row_count == 0:
-                return False, {}, "CSV file contains 0 valid flow records."
-            return True, {path_obj.name: row_count}, None
-        except Exception as exc:
-            return False, {}, f"Failed to read CSV file {path_obj.name}: {exc}"
-
-    # ------------------------------------------------------------------
-    # 3. NÉN GZIP MỨC NHẸ & ĐẨY APPEND-ONLY THEO HIVE-STYLE LÊN MINIO
-    # ------------------------------------------------------------------
     def _prefix_exists(self, prefix: str) -> bool:
         resp = self.s3_client.list_objects_v2(Bucket=self.bucket_name, Prefix=prefix, MaxKeys=1)
         return resp.get("KeyCount", 0) > 0
@@ -418,15 +342,10 @@ class BronzeGovernanceManager:
         pcap_stem: str,
         zeek_filter_path: str,
         pcap_sha256: str,
-        source_tool: str = "zeek",
-        schema_profile: str = "zeek_conn",
+        schema_profile: str = "pcap",
         batch_id: Optional[str] = None,
     ) -> Tuple[str, str]:
-        """
-        Kiểm tra chất lượng, nén Gzip mức nhẹ (nếu bật), đẩy Append-Only lên MinIO theo Hive-style
-        và ghi lại Data Lineage vào Iceberg cho cả luồng Zeek (.log) và CICFlowMeter (.csv).
-        Trả về (bronze_s3_uri, batch_id) để lan truyền xuống các tầng Silver và Gold.
-        """
+        """Kiểm tra chất lượng log Zeek, nén Gzip mức nhẹ, đẩy Append-Only lên MinIO và ghi Manifest."""
         now_utc = datetime.now(timezone.utc)
         batch_id = batch_id or str(uuid.uuid4())
         ingest_date = now_utc.strftime("%Y-%m-%d")
@@ -434,36 +353,16 @@ class BronzeGovernanceManager:
 
         file_size = os.path.getsize(pcap_path)
         source_file = os.path.basename(pcap_path)
-        zeek_filter_sha256 = (
-            compute_sha256(zeek_filter_path)
-            if (source_tool == "zeek" and os.path.exists(zeek_filter_path))
-            else "none"
-        )
+        zeek_filter_sha256 = compute_sha256(zeek_filter_path) if os.path.exists(zeek_filter_path) else "none"
 
-        # Bước A: Kiểm tra chất lượng theo từng công cụ nguồn
-        if source_tool == "cicflowmeter":
-            is_valid, record_counts, err_msg = self.validate_bronze_csv(pcap_path)
-            files_to_upload = [Path(pcap_path)] if is_valid else []
-        else:
-            is_valid, record_counts, err_msg = self.validate_bronze_logs(local_bronze_dir)
-            files_to_upload = [f for f in Path(local_bronze_dir).glob("*.log") if f.stat().st_size > 0] if is_valid else []
+        is_valid, record_counts, err_msg = self.validate_bronze_logs(local_bronze_dir)
+        files_to_upload = [f for f in Path(local_bronze_dir).glob("*.log") if f.stat().st_size > 0] if is_valid else []
 
         if not is_valid:
-            quarantine_target = f"{self.quarantine_prefix}/{source_tool}/{hive_partition}/{pcap_stem}__{batch_id[:8]}"
-            if source_tool == "cicflowmeter" and os.path.exists(pcap_path):
-                self.s3_client.upload_file(
-                    pcap_path,
-                    self.bucket_name,
-                    f"{quarantine_target}/{source_file}",
-                )
-            else:
-                for f in Path(local_bronze_dir).glob("*.log"):
-                    if f.stat().st_size > 0:
-                        self.s3_client.upload_file(
-                            str(f),
-                            self.bucket_name,
-                            f"{quarantine_target}/{f.name}",
-                        )
+            quarantine_target = f"{self.quarantine_prefix}/zeek/{hive_partition}/{pcap_stem}__{batch_id[:8]}"
+            for f in Path(local_bronze_dir).glob("*.log"):
+                if f.stat().st_size > 0:
+                    self.s3_client.upload_file(str(f), self.bucket_name, f"{quarantine_target}/{f.name}")
             quarantine_uri = f"s3a://{self.bucket_name}/{quarantine_target}"
             self._append_manifest_record(
                 batch_id=batch_id,
@@ -478,21 +377,20 @@ class BronzeGovernanceManager:
                 log_summary_json=json.dumps(record_counts),
                 status="QUARANTINED",
                 error_message=err_msg,
-                source_tool=source_tool,
+                source_tool="zeek",
                 schema_profile=schema_profile,
             )
             shutil.rmtree(local_bronze_dir, ignore_errors=True)
             raise ValueError(f"[Bronze Quarantine] Batch {batch_id} rejected: {err_msg} (Moved to {quarantine_uri})")
 
-        # Bước B: Đảm bảo Append-Only tuyệt đối trên MinIO
-        base_prefix = f"{self.bronze_prefix}/{source_tool}/{hive_partition}/{pcap_stem}"
+        base_prefix = f"{self.bronze_prefix}/zeek/{hive_partition}/{pcap_stem}"
         target_prefix = f"{base_prefix}__{batch_id[:8]}" if self._prefix_exists(base_prefix) else base_prefix
 
         s3_metadata = {
             "batch-id": batch_id,
-            "file-sha256": pcap_sha256,
+            "pcap-sha256": pcap_sha256,
             "source-file": source_file,
-            "source-tool": source_tool,
+            "source-tool": "zeek",
             "schema-profile": schema_profile,
             "zeek-filter-sha256": zeek_filter_sha256,
             "pipeline-version": self.pipeline_version,
@@ -509,7 +407,6 @@ class BronzeGovernanceManager:
 
         bronze_s3_uri = f"s3a://{self.bucket_name}/{target_prefix}"
 
-        # Bước C: Ghi nhận Data Lineage vào Iceberg
         self._append_manifest_record(
             batch_id=batch_id,
             pcap_sha256=pcap_sha256,
@@ -523,15 +420,12 @@ class BronzeGovernanceManager:
             log_summary_json=json.dumps(record_counts),
             status="SUCCESS",
             error_message=None,
-            source_tool=source_tool,
+            source_tool="zeek",
             schema_profile=schema_profile,
         )
 
         fmt_label = "Gzip" if self.enable_gzip else "raw"
-        print(
-            f"  [Bronze -> MinIO] Archived {len(files_to_upload)} {fmt_label} "
-            f"[{source_tool}:{schema_profile}] file(s): {bronze_s3_uri}"
-        )
+        print(f"  [Bronze -> MinIO] Archived {len(files_to_upload)} {fmt_label} Zeek log(s): {bronze_s3_uri}")
         return bronze_s3_uri, batch_id
 
     def _append_manifest_record(self, **kwargs) -> None:
@@ -539,11 +433,7 @@ class BronzeGovernanceManager:
         df_record = self.spark.createDataFrame([kwargs], schema=MANIFEST_SCHEMA)
         df_record.coalesce(1).writeTo(self.manifest_table).append()
 
-    # ------------------------------------------------------------------
-    # 4. SỔ CÁI LINEAGE XUYÊN TẦNG (BRONZE -> SILVER -> GOLD)
-    # ------------------------------------------------------------------
     def get_latest_snapshot_id(self, namespace: str, table_name: str) -> Optional[int]:
-        """Lấy Snapshot ID mới nhất của một bảng Iceberg để lưu vết chính xác phiên bản dữ liệu."""
         full_table = f"{self.catalog}.{namespace}.{table_name}"
         if not self.spark.catalog.tableExists(full_table):
             return None
@@ -557,7 +447,6 @@ class BronzeGovernanceManager:
         self,
         batch_id: str,
         capture_source: str,
-        source_tool: str,
         schema_profile: str,
         silver_records: int,
         gold_flow_features_records: int,
@@ -566,14 +455,13 @@ class BronzeGovernanceManager:
         gold_dim_counts: Dict[str, int],
         duration_seconds: float,
     ) -> None:
-        """Ghi sổ cái đối soát số lượng bản ghi và snapshot xuyên suốt Bronze -> Silver -> Gold."""
         now_utc = datetime.now(timezone.utc)
         silver_snapshot_id = self.get_latest_snapshot_id("silver", "unified_flows")
 
         record = {
             "batch_id": batch_id,
             "capture_source": capture_source,
-            "source_tool": source_tool,
+            "source_tool": "zeek",
             "schema_profile": schema_profile,
             "pipeline_version": self.pipeline_version,
             "data_model_version": self.data_model_version,
@@ -594,9 +482,6 @@ class BronzeGovernanceManager:
             f"(Silver snapshot: {silver_snapshot_id})"
         )
 
-    # ------------------------------------------------------------------
-    # 5. CHÍNH SÁCH LƯU LOCAL 7 NGÀY GẦN NHẤT (HOT RETENTION)
-    # ------------------------------------------------------------------
     def enforce_local_retention(self, bronze_base_dir: str, enable_local: bool = True) -> None:
         base_path = Path(bronze_base_dir)
         if not base_path.exists():
