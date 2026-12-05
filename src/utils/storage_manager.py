@@ -1,6 +1,7 @@
 import os
 import glob
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 from dotenv import load_dotenv
@@ -16,6 +17,14 @@ DIM_PRIMARY_KEYS = {
     "dim_protocol": ["protocol_key"],
 }
 
+# Quy chuẩn thứ tự sắp xếp vật lý (Write Sort Order) giúp tối ưu min/max pruning trong metadata Iceberg
+TABLE_SORT_ORDERS = {
+    "silver.unified_flows": ["capture_source", "event_time"],
+    "gold.fact_flows": ["capture_source", "traffic_direction", "event_time"],
+    "gold.flow_features": ["capture_source", "uid"],
+    "gold.window_metrics": ["capture_source", "window_start"],
+}
+
 
 def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
     if val is None:
@@ -25,8 +34,10 @@ def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
 
 class MedallionStorageManager:
     """
-    Quản lý lưu trữ Medallion (Local + Apache Iceberg) với:
-    - Tự động tiến hóa Schema (ALTER TABLE ADD COLUMNS)
+    Quản lý lưu trữ Medallion (Local + Apache Iceberg) với đầy đủ quản trị metadata:
+    - Tự động tiến hóa Schema (ALTER TABLE ADD COLUMNS) có ghi nhật ký
+    - Áp dụng Write Sort Order tối ưu thống kê cột min/max trong manifest
+    - Gắn Table Properties & Lineage Tags (batch_id, pipeline_version, layer, retention)
     - Hợp nhất khóa chiều Dimension không mất dữ liệu lịch sử
     - Chống trùng lặp phân vùng Fact/Silver khi chạy lại với --force
     """
@@ -41,6 +52,8 @@ class MedallionStorageManager:
         lakehouse_mode: str = "append",
         force_reingest: bool = False,
         catalog_name: str = "iceberg",
+        batch_id: Optional[str] = None,
+        pipeline_version: Optional[str] = None,
     ):
         self.spark = spark
         self.pcap_stem = pcap_stem
@@ -65,14 +78,55 @@ class MedallionStorageManager:
         self.lakehouse_mode = lakehouse_mode
         self.force_reingest = force_reingest
         self.catalog = catalog_name
+        self.batch_id = batch_id or "manual_run"
+        self.pipeline_version = pipeline_version or os.getenv("PIPELINE_VERSION", "v1.0.0")
         self.data_model_version = os.getenv("DATA_MODEL_VERSION", "dm_v1.0")
+        self.governance_owner = os.getenv("GOVERNANCE_OWNER", "dminh14")
+        self.governance_domain = os.getenv("GOVERNANCE_DOMAIN", "network_intrusion_detection")
+        self.retain_snapshots = os.getenv("ICEBERG_RETAIN_SNAPSHOTS", "5")
+        self.max_snapshot_age_hours = int(os.getenv("ICEBERG_SNAPSHOT_MAX_AGE_HOURS", "72"))
 
         if self.enable_lakehouse:
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.silver")
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.gold")
 
+    def _build_governance_properties(self, namespace: str) -> Dict[str, str]:
+        """Tạo tập thuộc tính kỹ thuật & quản trị (TBLPROPERTIES) cho bảng Iceberg."""
+        max_age_ms = self.max_snapshot_age_hours * 3600 * 1000
+        return {
+            "format-version": "2",
+            "write.format.default": "parquet",
+            "write.parquet.compression-codec": "zstd",
+            "write.target-file-size-bytes": "134217728",
+            "write.metadata.metrics.default": "truncate(16)",
+            "write.metadata.delete-after-commit.enabled": "true",
+            "write.metadata.previous-versions-max": "3",
+            "history.expire.min-snapshots-to-keep": str(self.retain_snapshots),
+            "history.expire.max-snapshot-age-ms": str(max_age_ms),
+            "governance.layer": namespace,
+            "governance.domain": self.governance_domain,
+            "governance.owner": self.governance_owner,
+            "governance.pipeline.version": self.pipeline_version,
+            "governance.last.batch.id": self.batch_id,
+            "governance.last.capture.source": self.pcap_stem,
+            "governance.updated.at.utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "data.model.version": self.data_model_version,
+        }
+
+    def _apply_table_governance(self, full_table: str, namespace: str, table_name: str, df_cols: List[str]) -> None:
+        """Đồng bộ TBLPROPERTIES và Write Sort Order trên bảng Iceberg (kể cả khi append)."""
+        props = self._build_governance_properties(namespace)
+        props_sql = ", ".join(f"'{k}' = '{v}'" for k, v in props.items())
+        self.spark.sql(f"ALTER TABLE {full_table} SET TBLPROPERTIES ({props_sql})")
+
+        table_key = f"{namespace}.{table_name}"
+        sort_cols = [c for c in TABLE_SORT_ORDERS.get(table_key, []) if c in df_cols]
+        if sort_cols:
+            order_expr = ", ".join(sort_cols)
+            self.spark.sql(f"ALTER TABLE {full_table} WRITE ORDERED BY {order_expr}")
+
     def _sync_iceberg_schema(self, full_table: str, df: DataFrame) -> None:
-        """Tự động bổ sung cột mới vào bảng Iceberg hiện có nếu schema mở rộng."""
+        """Tự động bổ sung cột mới vào bảng Iceberg hiện có và ghi log tiến hóa schema."""
         existing_cols = {f.name for f in self.spark.table(full_table).schema.fields}
         missing_cols = [
             f"{field.name} {field.dataType.simpleString()}"
@@ -80,6 +134,7 @@ class MedallionStorageManager:
             if field.name not in existing_cols
         ]
         if missing_cols:
+            print(f"  [Schema Evolution] Adding columns to {full_table}: {missing_cols}")
             self.spark.sql(f"ALTER TABLE {full_table} ADD COLUMNS ({', '.join(missing_cols)})")
 
     def _write_local(self, df: DataFrame, output_path: str) -> None:
@@ -120,20 +175,15 @@ class MedallionStorageManager:
 
         full_table = f"{self.catalog}.{namespace}.{table_name}"
         write_mode = mode or self.lakehouse_mode
+        props = self._build_governance_properties(namespace)
 
-        df_to_write = df.coalesce(1)
+        table_key = f"{namespace}.{table_name}"
+        sort_cols = [c for c in TABLE_SORT_ORDERS.get(table_key, []) if c in df.columns]
+        df_to_write = df.sortWithinPartitions(*sort_cols).coalesce(1) if sort_cols else df.coalesce(1)
 
-        writer = (
-            df_to_write.writeTo(full_table)
-            .tableProperty("format-version", "2")
-            .tableProperty("write.format.default", "parquet")
-            .tableProperty("write.parquet.compression-codec", "zstd")
-            .tableProperty("write.target-file-size-bytes", "134217728")
-            .tableProperty("write.metadata.metrics.default", "truncate(16)")
-            .tableProperty("write.metadata.delete-after-commit.enabled", "true")
-            .tableProperty("write.metadata.previous-versions-max", "3")
-            .tableProperty("data.model.version", self.data_model_version)
-        )
+        writer = df_to_write.writeTo(full_table)
+        for k, v in props.items():
+            writer = writer.tableProperty(k, v)
 
         if partition_cols:
             valid_cols = [F.col(c) for c in partition_cols if c in df.columns]
@@ -142,11 +192,13 @@ class MedallionStorageManager:
 
         if not self.spark.catalog.tableExists(full_table):
             writer.create()
+            self._apply_table_governance(full_table, namespace, table_name, df.columns)
         elif write_mode == "overwrite":
             writer.createOrReplace()
+            self._apply_table_governance(full_table, namespace, table_name, df.columns)
         else:
             self._sync_iceberg_schema(full_table, df_to_write)
-            # Nếu chạy lại với --force, xóa dữ liệu cũ của riêng capture_source này trước khi append
+            self._apply_table_governance(full_table, namespace, table_name, df.columns)
             if replace_partition and "capture_source" in df.columns:
                 safe_stem = self.pcap_stem.replace("'", "''")
                 self.spark.sql(f"DELETE FROM {full_table} WHERE capture_source = '{safe_stem}'")
@@ -207,7 +259,6 @@ class MedallionStorageManager:
                 self._sync_iceberg_schema(full_table, df_dim)
                 pk_cols = DIM_PRIMARY_KEYS[name]
                 df_existing = self.spark.table(full_table)
-                # Vật liệu hóa bảng hợp nhất trên RAM để tránh xung đột đọc-ghi đồng thời trên cùng 1 bảng Iceberg
                 df_merged = (
                     df_existing.unionByName(df_dim, allowMissingColumns=True)
                     .dropDuplicates(pk_cols)
@@ -222,16 +273,16 @@ class MedallionStorageManager:
                 self._write_iceberg(df_dim, "gold", name, mode="overwrite")
 
         for name, df_fact in facts.items():
-         self._write_local(df_fact, os.path.join(dw_dir, name))
-         fact_partitions = (
-             ["capture_source", "traffic_direction"]
-             if "traffic_direction" in df_fact.columns
-             else ["capture_source"]
-         )
-         self._write_iceberg(
-             df_fact,
-             "gold",
-             name,
-             partition_cols=fact_partitions,
-             replace_partition=self.force_reingest,
-         )
+            self._write_local(df_fact, os.path.join(dw_dir, name))
+            fact_partitions = (
+                ["capture_source", "traffic_direction"]
+                if "traffic_direction" in df_fact.columns
+                else ["capture_source"]
+            )
+            self._write_iceberg(
+                df_fact,
+                "gold",
+                name,
+                partition_cols=fact_partitions,
+                replace_partition=self.force_reingest,
+            )

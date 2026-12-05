@@ -17,6 +17,13 @@ MINIO_REGION = os.getenv("MINIO_REGION", "us-east-1")
 WAREHOUSE_BUCKET = os.getenv("WAREHOUSE_BUCKET", "warehouse")
 CATALOG_URI = os.getenv("ICEBERG_REST_URI", "http://localhost:8181")
 
+# Cấu hình kết nối PostgreSQL Catalog Backend (phục vụ Metadata Observability)
+ICEBERG_PG_HOST = os.getenv("ICEBERG_PG_HOST", "localhost")
+ICEBERG_PG_PORT = int(os.getenv("ICEBERG_PG_PORT", "5433"))
+ICEBERG_PG_DB = os.getenv("ICEBERG_PG_DB", "iceberg_catalog")
+ICEBERG_PG_USER = os.getenv("ICEBERG_PG_USER", "iceberg")
+ICEBERG_PG_PASSWORD = os.getenv("ICEBERG_PG_PASSWORD", "iceberg_password")
+
 # Ánh xạ thông tin MinIO sang biến chuẩn của AWS SDK v2 (S3FileIO)
 os.environ.setdefault("AWS_ACCESS_KEY_ID", MINIO_USER)
 os.environ.setdefault("AWS_SECRET_ACCESS_KEY", MINIO_PASSWORD)

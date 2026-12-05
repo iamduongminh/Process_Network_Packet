@@ -11,6 +11,7 @@ from configs.zeek_schemas import (
 )
 from src.utils.spark_session import get_spark_session
 from src.utils.storage_manager import MedallionStorageManager
+from src.utils.lakehouse_maintenance import inspect_lakehouse_metadata, run_maintenance
 from src.ingestion.zeek.pcap_extractor import extract_pcap_to_bronze
 from src.processing.transformations import cleaning, enrichment, feature_engineering, modeling
 from src.utils.bronze_governance import (
@@ -46,10 +47,12 @@ def main():
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Bỏ qua kiểm tra trùng lặp SHA-256 và nạp lại PCAP theo cơ chế Append-Only",
+        help="Bỏ qua kiểm tra trùng lặp SHA-256 và nạp lại PCAP",
     )
     parser.add_argument("--no-local", action="store_true", help="Tắt lưu trữ dữ liệu ra ổ đĩa local")
     parser.add_argument("--no-lakehouse", action="store_true", help="Tắt đẩy dữ liệu lên Iceberg/MinIO")
+    parser.add_argument("--inspect-metadata", action="store_true", help="In báo cáo Iceberg metadata sau khi nạp xong")
+    parser.add_argument("--maintain", action="store_true", help="Chạy compaction & dọn snapshot cũ sau khi nạp xong")
     args = parser.parse_args()
 
     # 1. XÁC THỰC ĐỊNH DẠNG PCAP/PCAPNG
@@ -71,6 +74,8 @@ def main():
             local_format=args.format,
             lakehouse_mode=args.mode,
             force_reingest=args.force,
+            batch_id=batch_id,
+            pipeline_version=pipeline_version,
         )
 
         bronze_gov = None
@@ -103,6 +108,7 @@ def main():
                 schema_profile=schema_profile,
                 batch_id=batch_id,
             )
+            storage.batch_id = batch_id
 
         # 4. TẦNG SILVER: Hợp nhất 8 luồng log Zeek + gắn metadata truy vết
         schemas = get_zeek_schemas()
@@ -170,6 +176,12 @@ def main():
 
         if bronze_gov is not None:
             bronze_gov.enforce_local_retention(BRONZE_DIR, enable_local=storage.enable_local)
+
+        if storage.enable_lakehouse:
+            if args.maintain:
+                run_maintenance(spark_session=spark)
+            elif args.inspect_metadata:
+                inspect_lakehouse_metadata(spark)
 
     finally:
         spark.stop()
