@@ -29,7 +29,7 @@ FACT_FLOWS_COLUMNS = [
     "resp_pkts",
     "total_pkts",
     "is_conn_failed",
-    # 4. L7 Application Measures (16 cột)
+    # 4. Core L7 Application Measures (20 cột)
     "dns_query_count",
     "is_dns_error",
     "dns_max_query_len",
@@ -39,14 +39,33 @@ FACT_FLOWS_COLUMNS = [
     "is_obsolete_tls",
     "ssl_has_sni",
     "is_ssl_cert_invalid",
+    "file_transfer_count",
+    "file_total_bytes",
+    "file_has_executable",
+    "weird_event_count",
+    "weird_has_notice",
+    "ftp_cmd_count",
+    "is_ftp_error",
+    "ftp_has_login",
+    "ssh_session_count",
+    "ssh_auth_attempts",
+    "is_ssh_auth_failed",
+    # 5. Enterprise L7 Application Measures (14 cột)
     "smb_file_ops_count",
     "smb_total_file_bytes",
     "smb_has_modify_op",
+    "smb_mapping_count",
+    "smb_has_admin_share",
+    "dcerpc_call_count",
     "krb_req_count",
     "is_krb_failed",
     "ntlm_auth_count",
     "is_ntlm_failed",
-    # 5. Governance & Lineage (4 cột - capture_source được bổ sung ở batch_pipeline.py)
+    "ldap_msg_count",
+    "is_ldap_error",
+    "ldap_search_count",
+    "ldap_total_results",
+    # 6. Governance & Lineage (4 cột - capture_source được bổ sung ở batch_pipeline.py)
     "source_tool",
     "schema_profile",
     "batch_id",
@@ -124,15 +143,18 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
         .withColumn(
             "common_service",
             F.when(F.col("port") < 0, "Unknown")
+            .when(F.col("port") == 21, "FTP")
+            .when(F.col("port") == 22, "SSH")
             .when(F.col("port") == 53, "DNS")
             .when((F.col("port") == 80) & (F.col("proto") == "tcp"), "HTTP")
+            .when(F.col("port") == 88, "Kerberos")
+            .when(F.col("port") == 135, "DCE/RPC Endpoint Mapper")
+            .when(F.col("port").isin(389, 636), "LDAP / LDAPS")
             .when((F.col("port") == 443) & (F.col("proto") == "tcp"), "HTTPS")
             .when((F.col("port") == 443) & (F.col("proto") == "udp"), "QUIC (HTTP/3)")
-            .when(F.col("port") == 8443, "HTTPS-Alt")
             .when(F.col("port") == 445, "SMB")
-            .when(F.col("port") == 88, "Kerberos")
-            .when(F.col("port") == 22, "SSH")
             .when(F.col("port") == 3389, "RDP")
+            .when(F.col("port") == 8443, "HTTPS-Alt")
             .when(F.col("port").isin(5353, 5355, 1900), "Local Discovery (mDNS/LLMNR/SSDP)")
             .when(F.col("port") >= 49152, "Ephemeral / Client Port")
             .otherwise("Registered / Custom Service"),
@@ -147,7 +169,7 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
         .select("proto", "service")
         .distinct()
         .withColumn("protocol_key", F.concat_ws("_", F.col("proto"), F.col("service")))
-        .withColumn("is_encrypted", F.col("service").isin("ssl", "tls", "ssh", "quic"))
+        .withColumn("is_encrypted", F.col("service").rlike(r"(^|,)(ssl|tls|ssh|quic|ftps|sftp|ldaps)(,|$)"))
         .withColumn(
             "osi_layer",
             F.when(F.col("service") != "unknown", "Application (L7)")
@@ -162,7 +184,7 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
         )
         .withColumn(
             "layer_description",
-            F.when(F.col("service") != "unknown", "Application Layer protocols (HTTP, DNS, TLS, SMB, Kerberos...)")
+            F.when(F.col("service") != "unknown", "Application Layer protocols (HTTP, DNS, TLS, FTP, SSH, SMB, Kerberos, LDAP...)")
             .when(F.col("proto").isin("tcp", "udp"), "End-to-end transport protocols (TCP, UDP)")
             .otherwise("Network / Control protocols (ICMP, ARP, IGMP...)"),
         )

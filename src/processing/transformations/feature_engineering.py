@@ -5,12 +5,8 @@ from pyspark.sql.window import Window
 
 def build_flow_features(df_silver: DataFrame) -> DataFrame:
     """
-    Trích xuất vector đặc trưng cấp độ luồng (Flow-Level Feature Store: gold.flow_features).
-    Tuân thủ chuẩn Feature Store:
-      - Entity Key: uid
-      - Event Timestamp: event_time
-      - Feature Columns: Đặc trưng tỷ lệ, log-scale, hành vi L4/L7 và ngữ cảnh trượt 60s theo orig_h
-      - Lineage Metadata: capture_source, batch_id, pipeline_version
+    Trích xuất vector đặc trưng cấp độ luồng (Flow-Level Feature Store: gold.flow_features),
+    kết hợp đầy đủ đặc trưng hình thái L3/L4, vi mô gói tin FlowStats, L7 Core/Enterprise và cửa sổ trượt 60s.
     """
     orig_bytes = F.coalesce(F.col("orig_bytes"), F.lit(0)).cast("double")
     resp_bytes = F.coalesce(F.col("resp_bytes"), F.lit(0)).cast("double")
@@ -18,6 +14,11 @@ def build_flow_features(df_silver: DataFrame) -> DataFrame:
     resp_pkts = F.coalesce(F.col("resp_pkts"), F.lit(0)).cast("double")
     missed_bytes = F.coalesce(F.col("missed_bytes"), F.lit(0)).cast("double")
     duration = F.greatest(F.coalesce(F.col("duration"), F.lit(0.0)).cast("double"), F.lit(0.0))
+
+    pkt_len_mean = F.coalesce(F.col("pkt_len_mean"), F.lit(0.0)).cast("double")
+    pkt_len_std = F.coalesce(F.col("pkt_len_std"), F.lit(0.0)).cast("double")
+    iat_mean = F.coalesce(F.col("iat_mean"), F.lit(0.0)).cast("double")
+    iat_std = F.coalesce(F.col("iat_std"), F.lit(0.0)).cast("double")
 
     total_bytes = orig_bytes + resp_bytes
     total_pkts = orig_pkts + resp_pkts
@@ -30,28 +31,30 @@ def build_flow_features(df_silver: DataFrame) -> DataFrame:
         .rangeBetween(-60, 0)
     )
 
-    dns_cnt = F.coalesce(F.col("dns_query_count"), F.lit(0))
-    http_cnt = F.coalesce(F.col("http_req_count"), F.lit(0))
-    ssl_sni = F.coalesce(F.col("ssl_has_sni"), F.lit(0))
-    smb_cnt = F.coalesce(F.col("smb_file_ops_count"), F.lit(0))
-    krb_cnt = F.coalesce(F.col("krb_req_count"), F.lit(0))
-    ntlm_cnt = F.coalesce(F.col("ntlm_auth_count"), F.lit(0))
-
     l7_depth = (
-        F.when(dns_cnt > 0, 1).otherwise(0)
-        + F.when(http_cnt > 0, 1).otherwise(0)
-        + F.when(ssl_sni > 0, 1).otherwise(0)
-        + F.when(smb_cnt > 0, 1).otherwise(0)
-        + F.when(krb_cnt > 0, 1).otherwise(0)
-        + F.when(ntlm_cnt > 0, 1).otherwise(0)
+        F.when(F.coalesce(F.col("dns_query_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("http_req_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("ssl_has_sni"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("file_transfer_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("ftp_cmd_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("ssh_session_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("smb_file_ops_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("smb_mapping_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("dcerpc_call_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("krb_req_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("ntlm_auth_count"), F.lit(0)) > 0, 1).otherwise(0)
+        + F.when(F.coalesce(F.col("ldap_msg_count"), F.lit(0)) > 0, 1).otherwise(0)
     )
 
     l7_errors = (
         F.coalesce(F.col("is_dns_error"), F.lit(0))
         + F.coalesce(F.col("is_http_error"), F.lit(0))
         + F.coalesce(F.col("is_ssl_cert_invalid"), F.lit(0))
+        + F.coalesce(F.col("is_ftp_error"), F.lit(0))
+        + F.coalesce(F.col("is_ssh_auth_failed"), F.lit(0))
         + F.coalesce(F.col("is_krb_failed"), F.lit(0))
         + F.coalesce(F.col("is_ntlm_failed"), F.lit(0))
+        + F.coalesce(F.col("is_ldap_error"), F.lit(0))
     )
 
     df_features = (
@@ -66,12 +69,14 @@ def build_flow_features(df_silver: DataFrame) -> DataFrame:
         .withColumn("feat_orig_bytes_per_pkt", orig_bytes / (orig_pkts + F.lit(1.0)))
         .withColumn("feat_resp_bytes_per_pkt", resp_bytes / (resp_pkts + F.lit(1.0)))
         .withColumn("feat_missed_bytes_ratio", missed_bytes / (total_bytes + F.lit(1.0)))
-        # 2. Biến đổi Log-scale giảm lệch phân phối đuôi dài (DDoS / Data Exfiltration)
+        # 2. Biến đổi Log-scale & hệ số biến thiên vi mô gói tin
         .withColumn("feat_log_duration", F.log1p(duration))
         .withColumn("feat_log_orig_bytes", F.log1p(F.greatest(orig_bytes, F.lit(0.0))))
         .withColumn("feat_log_resp_bytes", F.log1p(F.greatest(resp_bytes, F.lit(0.0))))
         .withColumn("feat_log_orig_pkts", F.log1p(F.greatest(orig_pkts, F.lit(0.0))))
         .withColumn("feat_log_resp_pkts", F.log1p(F.greatest(resp_pkts, F.lit(0.0))))
+        .withColumn("feat_pkt_len_cv", pkt_len_std / (pkt_len_mean + F.lit(1.0)))
+        .withColumn("feat_iat_cv", iat_std / (iat_mean + F.lit(1e-6)))
         # 3. Tốc độ & thông lượng
         .withColumn("feat_orig_byte_rate", orig_bytes / safe_duration)
         .withColumn("feat_resp_byte_rate", resp_bytes / safe_duration)
@@ -98,19 +103,40 @@ def build_flow_features(df_silver: DataFrame) -> DataFrame:
     )
 
     feature_cols = [c for c in df_features.columns if c.startswith("feat_")]
-    l7_raw_cols = [
+    base_stat_and_l7_cols = [
+        # L4 rates & TCP flags
+        "fwd_pkt_len_mean", "bwd_pkt_len_mean", "down_up_ratio",
+        "orig_to_resp_pkt_ratio", "flow_byts_s", "flow_pkts_s",
+        "syn_flag_cnt", "fin_flag_cnt", "rst_flag_cnt", "ack_flag_cnt",
+        "psh_flag_cnt", "urg_flag_cnt",
+        # FlowStats packet micro-statistics
+        "pkt_len_min", "pkt_len_max", "pkt_len_mean", "pkt_len_std",
+        "iat_min", "iat_max", "iat_mean", "iat_std",
+        "init_fwd_win_bytes", "init_bwd_win_bytes",
+        "fwd_header_bytes", "bwd_header_bytes",
+        # Core L7
         "dns_query_count", "is_dns_error", "dns_max_query_len",
         "http_req_count", "is_http_error", "http_max_uri_len",
         "is_obsolete_tls", "ssl_has_sni", "is_ssl_cert_invalid",
+        "file_transfer_count", "file_total_bytes", "file_has_executable",
+        "weird_event_count", "weird_has_notice",
+        "ftp_cmd_count", "is_ftp_error", "ftp_has_login",
+        "ssh_session_count", "ssh_auth_attempts", "is_ssh_auth_failed",
+        # Enterprise L7
         "smb_file_ops_count", "smb_total_file_bytes", "smb_has_modify_op",
-        "krb_req_count", "is_krb_failed", "ntlm_auth_count", "is_ntlm_failed",
+        "smb_mapping_count", "smb_has_admin_share",
+        "dcerpc_call_count",
+        "krb_req_count", "is_krb_failed",
+        "ntlm_auth_count", "is_ntlm_failed",
+        "ldap_msg_count", "is_ldap_error",
+        "ldap_search_count", "ldap_total_results",
     ]
-    existing_l7_cols = [c for c in l7_raw_cols if c in df_features.columns]
+    existing_extra_cols = [c for c in base_stat_and_l7_cols if c in df_features.columns]
 
     select_cols = (
         ["uid", "event_time", "orig_p", "resp_p"]
         + feature_cols
-        + existing_l7_cols
+        + existing_extra_cols
         + ["capture_source", "batch_id", "pipeline_version"]
     )
     return df_features.select(*select_cols)
@@ -119,11 +145,10 @@ def build_flow_features(df_silver: DataFrame) -> DataFrame:
 def build_window_features(df_silver: DataFrame, window_duration: str = "1 minute") -> DataFrame:
     """
     Trích xuất đặc trưng tổng hợp theo cửa sổ thời gian & IP nguồn (Window-Level Feature Store: gold.window_metrics),
-    bao gồm Shannon Entropy của cổng đích để phát hiện PortScan / DDoS.
+    bao gồm Shannon Entropy của cổng đích và chỉ số bất thường L7 để phát hiện PortScan / DDoS / Brute-force.
     """
     df_with_win = df_silver.withColumn("time_window", F.window("event_time", window_duration))
 
-    # Tính Shannon Entropy của cổng đích trong từng (time_window, orig_h) bằng SQL thuần
     port_counts = (
         df_with_win.groupBy("time_window", "orig_h", "resp_p")
         .agg(F.count("uid").alias("port_flow_cnt"))
@@ -157,7 +182,22 @@ def build_window_features(df_silver: DataFrame, window_duration: str = "1 minute
             F.sum(F.coalesce(F.col("is_dns_error"), F.lit(0))).alias("win_dns_errors"),
             F.sum(F.coalesce(F.col("http_req_count"), F.lit(0))).alias("win_http_reqs"),
             F.sum(F.coalesce(F.col("is_http_error"), F.lit(0))).alias("win_http_errors"),
-            F.sum(F.coalesce(F.col("is_krb_failed"), F.lit(0)) + F.coalesce(F.col("is_ntlm_failed"), F.lit(0))).alias("win_auth_failures"),
+            F.sum(F.coalesce(F.col("weird_event_count"), F.lit(0))).alias("win_weird_events"),
+            F.sum(F.coalesce(F.col("file_transfer_count"), F.lit(0))).alias("win_file_transfers"),
+            F.sum(F.coalesce(F.col("ftp_cmd_count"), F.lit(0)) + F.coalesce(F.col("ssh_session_count"), F.lit(0))).alias("win_ftp_ssh_events"),
+            F.sum(
+                F.coalesce(F.col("is_krb_failed"), F.lit(0))
+                + F.coalesce(F.col("is_ntlm_failed"), F.lit(0))
+                + F.coalesce(F.col("is_ssh_auth_failed"), F.lit(0))
+                + F.coalesce(F.col("is_ftp_error"), F.lit(0))
+                + F.coalesce(F.col("is_ldap_error"), F.lit(0))
+            ).alias("win_auth_failures"),
+            F.sum(
+                F.coalesce(F.col("smb_file_ops_count"), F.lit(0))
+                + F.coalesce(F.col("smb_mapping_count"), F.lit(0))
+                + F.coalesce(F.col("dcerpc_call_count"), F.lit(0))
+                + F.coalesce(F.col("ldap_msg_count"), F.lit(0))
+            ).alias("win_enterprise_events"),
         )
     )
 
@@ -183,6 +223,10 @@ def build_window_features(df_silver: DataFrame, window_duration: str = "1 minute
             F.col("win_dns_errors"),
             F.col("win_http_reqs"),
             F.col("win_http_errors"),
+            F.col("win_weird_events"),
+            F.col("win_file_transfers"),
+            F.col("win_ftp_ssh_events"),
             F.col("win_auth_failures"),
+            F.col("win_enterprise_events"),
         )
     )

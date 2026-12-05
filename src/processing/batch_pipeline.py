@@ -5,9 +5,13 @@ import argparse
 from pathlib import Path
 from pyspark.sql import functions as F
 
-from configs.zeek_schemas import (
-    ZEEK_FILTER_PATH, BRONZE_DIR, SILVER_DIR,
-    GOLD_FEATURE_STORE_DIR, GOLD_DATA_MODEL_DIR, get_zeek_schemas
+from configs.pipeline_config import (
+    ZEEK_FILTER_PATH,
+    BRONZE_DIR,
+    SILVER_DIR,
+    GOLD_FEATURE_STORE_DIR,
+    GOLD_DATA_MODEL_DIR,
+    get_zeek_schemas,
 )
 from src.utils.spark_session import get_spark_session
 from src.utils.storage_manager import MedallionStorageManager
@@ -40,7 +44,7 @@ def main():
         dest="pcap_path",
         type=str,
         required=True,
-        help="Path to input .pcap or .pcapng file (e.g., CIC-IDS2017 capture)",
+        help="Path to input .pcap or .pcapng file (e.g., CIC-IDS-2017 capture)",
     )
     parser.add_argument("--mode", type=str, choices=["append", "overwrite"], default="append", help="Iceberg write mode")
     parser.add_argument("--format", type=str, choices=["csv", "parquet"], default=None, help="Override local format")
@@ -48,6 +52,11 @@ def main():
         "--force",
         action="store_true",
         help="Bỏ qua kiểm tra trùng lặp SHA-256 và nạp lại PCAP",
+    )
+    parser.add_argument(
+        "--no-enterprise",
+        action="store_true",
+        help="Tắt 7 luồng giám sát Windows/AD (dùng cho PCAP máy cá nhân; mặc định bật đủ 16 luồng cho dataset)",
     )
     parser.add_argument("--no-local", action="store_true", help="Tắt lưu trữ dữ liệu ra ổ đĩa local")
     parser.add_argument("--no-lakehouse", action="store_true", help="Tắt đẩy dữ liệu lên Iceberg/MinIO")
@@ -61,6 +70,7 @@ def main():
     bronze_path = os.path.join(BRONZE_DIR, pcap_stem)
     pipeline_version = get_pipeline_version(PROJECT_ROOT)
     batch_id = str(uuid.uuid4())
+    enable_enterprise_logs = not args.no_enterprise
 
     spark = get_spark_session(f"NIDS_Batch_{pcap_stem}")
     spark.sparkContext.setLogLevel("WARN")
@@ -95,8 +105,16 @@ def main():
                     return
 
         # 3. TẦNG BRONZE: Bóc tách Zeek & lưu trữ Append-Only lên MinIO
-        print(f"[Bronze - Zeek] Extracting packets from {os.path.basename(args.pcap_path)} ({schema_profile})...")
-        extract_pcap_to_bronze(args.pcap_path, bronze_path, ZEEK_FILTER_PATH)
+        print(
+            f"[Bronze - Zeek] Extracting packets from {os.path.basename(args.pcap_path)} "
+            f"({schema_profile}, enterprise_logs={enable_enterprise_logs})..."
+        )
+        extract_pcap_to_bronze(
+            args.pcap_path,
+            bronze_path,
+            ZEEK_FILTER_PATH,
+            enable_enterprise_logs=enable_enterprise_logs,
+        )
 
         if storage.enable_lakehouse and bronze_gov is not None:
             _, batch_id = bronze_gov.archive_to_minio_append_only(
@@ -110,9 +128,9 @@ def main():
             )
             storage.batch_id = batch_id
 
-        # 4. TẦNG SILVER: Hợp nhất 8 luồng log Zeek + gắn metadata truy vết
+        # 4. TẦNG SILVER: Hợp nhất 16 luồng log Zeek + gắn metadata truy vết
         schemas = get_zeek_schemas()
-        print("[Silver - Zeek] Merging 8 Zeek log streams...")
+        print(f"[Silver - Zeek] Merging {len(schemas)} Zeek log streams...")
         logs = {
             name: read_bronze_log(spark, os.path.join(bronze_path, f"{name}.log"), schema)
             for name, schema in schemas.items()

@@ -1,74 +1,264 @@
 import pyspark.sql.functions as F
+from pyspark.sql import DataFrame
 
-def run(logs: dict):
-    df_conn = logs["conn"]
 
-    # 1. Thống kê vi mô gói tin (1-1 với uid)
-    stats_agg = logs["flow_stats"].groupBy("uid").agg(
-        F.first("pkt_len_min").alias("pkt_len_min"),
-        F.first("pkt_len_max").alias("pkt_len_max"),
-        F.first("pkt_len_mean").alias("pkt_len_mean"),
-        F.first("pkt_len_std").alias("pkt_len_std"),
-        F.first("iat_min").alias("iat_min"),
-        F.first("iat_max").alias("iat_max"),
-        F.first("iat_mean").alias("iat_mean"),
-        F.first("iat_std").alias("iat_std"),
-        F.first("init_fwd_win_bytes").alias("init_fwd_win_bytes"),
-        F.first("init_bwd_win_bytes").alias("init_bwd_win_bytes"),
-        F.first("fwd_header_bytes").alias("fwd_header_bytes"),
-        F.first("bwd_header_bytes").alias("bwd_header_bytes"),
-    )
+def _has_rows(logs: dict, stream_name: str) -> bool:
+    df = logs.get(stream_name)
+    return df is not None and not df.isEmpty()
 
-    # 2. Giao thức Internet (DNS, HTTP, SSL)
-    dns_agg = logs["dns"].groupBy("uid").agg(
-        F.count("*").alias("dns_query_count"),
-        F.max(F.when(F.col("rcode_name").isNotNull() & (F.col("rcode_name") != "NOERROR"), 1).otherwise(0)).alias("is_dns_error"),
-        F.max(F.coalesce(F.length("query"), F.lit(0))).alias("dns_max_query_len")
-    )
 
-    http_agg = logs["http"].groupBy("uid").agg(
-        F.count("*").alias("http_req_count"),
-        F.max(F.when(F.col("status_code") >= 400, 1).otherwise(0)).alias("is_http_error"),
-        F.max(F.coalesce(F.length("uri"), F.lit(0))).alias("http_max_uri_len")
-    )
+def _join_or_defaults(df_base: DataFrame, agg_df: DataFrame | None, defaults: dict[str, F.Column]) -> DataFrame:
+    """Left-join bảng tổng hợp nếu có dữ liệu; nếu rỗng thì gán thẳng giá trị mặc định để tránh shuffle."""
+    if agg_df is not None:
+        df_base = df_base.join(agg_df, "uid", "left")
+    for col_name, default_expr in defaults.items():
+        if col_name in df_base.columns:
+            df_base = df_base.withColumn(col_name, F.coalesce(F.col(col_name), default_expr))
+        else:
+            df_base = df_base.withColumn(col_name, default_expr)
+    return df_base
 
-    ssl_agg = logs["ssl"].groupBy("uid").agg(
-        F.max(F.when(F.col("version").isin("TLSv1.0", "TLSv1.1", "SSLv3"), 1).otherwise(0)).alias("is_obsolete_tls"),
-        F.max(F.when(F.col("server_name").isNotNull(), 1).otherwise(0)).alias("ssl_has_sni"),
-        F.max(F.when(F.col("validation_status").isNotNull() & (F.col("validation_status") != "ok"), 1).otherwise(0)).alias("is_ssl_cert_invalid")
-    )
 
-    # 3. Giao thức nội bộ doanh nghiệp (SMB, Kerberos, NTLM)
-    smb_agg = logs["smb_files"].groupBy("uid").agg(
-        F.count("*").alias("smb_file_ops_count"),
-        F.sum(F.coalesce(F.col("size"), F.lit(0))).alias("smb_total_file_bytes"),
-        F.max(F.when(F.col("action").isin("SMB::FILE_DELETE", "SMB::FILE_RENAME"), 1).otherwise(0)).alias("smb_has_modify_op")
-    )
+def run(logs: dict) -> DataFrame:
+    df = logs["conn"]
 
-    krb_agg = logs["kerberos"].groupBy("uid").agg(
-        F.count("*").alias("krb_req_count"),
-        F.max(F.when(F.col("success") == False, 1).otherwise(0)).alias("is_krb_failed")
-    )
+    # 1. Thống kê vi mô gói tin (flow_stats.log)
+    stats_agg = None
+    if _has_rows(logs, "flow_stats"):
+        stats_agg = logs["flow_stats"].groupBy("uid").agg(
+            F.first("pkt_len_min").alias("pkt_len_min"),
+            F.first("pkt_len_max").alias("pkt_len_max"),
+            F.first("pkt_len_mean").alias("pkt_len_mean"),
+            F.first("pkt_len_std").alias("pkt_len_std"),
+            F.first("iat_min").alias("iat_min"),
+            F.first("iat_max").alias("iat_max"),
+            F.first("iat_mean").alias("iat_mean"),
+            F.first("iat_std").alias("iat_std"),
+            F.first("init_fwd_win_bytes").alias("init_fwd_win_bytes"),
+            F.first("init_bwd_win_bytes").alias("init_bwd_win_bytes"),
+            F.first("fwd_header_bytes").alias("fwd_header_bytes"),
+            F.first("bwd_header_bytes").alias("bwd_header_bytes"),
+        )
+    df = _join_or_defaults(df, stats_agg, {
+        "pkt_len_min": F.lit(0),
+        "pkt_len_max": F.lit(0),
+        "pkt_len_mean": F.lit(0.0),
+        "pkt_len_std": F.lit(0.0),
+        "iat_min": F.lit(0.0),
+        "iat_max": F.lit(0.0),
+        "iat_mean": F.lit(0.0),
+        "iat_std": F.lit(0.0),
+        "init_fwd_win_bytes": F.lit(-1),
+        "init_bwd_win_bytes": F.lit(-1),
+        "fwd_header_bytes": F.lit(0),
+        "bwd_header_bytes": F.lit(0),
+    })
 
-    ntlm_agg = logs["ntlm"].groupBy("uid").agg(
-        F.count("*").alias("ntlm_auth_count"),
-        F.max(F.when(F.col("success") == False, 1).otherwise(0)).alias("is_ntlm_failed")
-    )
+    # 2. DNS (dns.log)
+    dns_agg = None
+    if _has_rows(logs, "dns"):
+        dns_agg = logs["dns"].groupBy("uid").agg(
+            F.count("*").alias("dns_query_count"),
+            F.max(F.when(F.col("rcode_name").isNotNull() & (F.col("rcode_name") != "NOERROR"), 1).otherwise(0)).alias("is_dns_error"),
+            F.max(F.coalesce(F.length("query"), F.lit(0))).alias("dns_max_query_len"),
+        )
+    df = _join_or_defaults(df, dns_agg, {
+        "dns_query_count": F.lit(0),
+        "is_dns_error": F.lit(0),
+        "dns_max_query_len": F.lit(0),
+    })
 
-    # 4. Left Join toàn bộ vào conn
-    df_joined = (
-        df_conn
-        .join(stats_agg, "uid", "left")
-        .join(dns_agg, "uid", "left")
-        .join(http_agg, "uid", "left")
-        .join(ssl_agg, "uid", "left")
-        .join(smb_agg, "uid", "left")
-        .join(krb_agg, "uid", "left")
-        .join(ntlm_agg, "uid", "left")
-    )
+    # 3. HTTP (http.log)
+    http_agg = None
+    if _has_rows(logs, "http"):
+        http_agg = logs["http"].groupBy("uid").agg(
+            F.count("*").alias("http_req_count"),
+            F.max(F.when(F.col("status_code") >= 400, 1).otherwise(0)).alias("is_http_error"),
+            F.max(F.coalesce(F.length("uri"), F.lit(0))).alias("http_max_uri_len"),
+        )
+    df = _join_or_defaults(df, http_agg, {
+        "http_req_count": F.lit(0),
+        "is_http_error": F.lit(0),
+        "http_max_uri_len": F.lit(0),
+    })
 
-    return df_joined.select(
-        "event_time", "uid",
+    # 4. SSL/TLS (ssl.log)
+    ssl_agg = None
+    if _has_rows(logs, "ssl"):
+        ssl_agg = logs["ssl"].groupBy("uid").agg(
+            F.max(F.when(F.col("version").isin("TLSv1.0", "TLSv1.1", "SSLv3"), 1).otherwise(0)).alias("is_obsolete_tls"),
+            F.max(F.when(F.col("server_name").isNotNull(), 1).otherwise(0)).alias("ssl_has_sni"),
+            F.max(F.when(F.col("validation_status").isNotNull() & (F.col("validation_status") != "ok"), 1).otherwise(0)).alias("is_ssl_cert_invalid"),
+        )
+    df = _join_or_defaults(df, ssl_agg, {
+        "is_obsolete_tls": F.lit(0),
+        "ssl_has_sni": F.lit(0),
+        "is_ssl_cert_invalid": F.lit(0),
+    })
+
+    # 5. Files (files.log — liên kết qua mảng conn_uids)
+    files_agg = None
+    if _has_rows(logs, "files"):
+        exec_mime_cond = F.lower(F.coalesce(F.col("mime_type"), F.lit(""))).rlike(r"(dosexec|executable|x-msdownload)")
+        exec_ext_cond = F.lower(F.coalesce(F.col("filename"), F.lit(""))).rlike(r"\.(exe|dll|ps1|bat|vbs|sh)$")
+        files_agg = (
+            logs["files"]
+            .filter(F.col("conn_uids").isNotNull() & (F.size("conn_uids") > 0))
+            .select(
+                F.explode("conn_uids").alias("uid"),
+                F.coalesce(F.col("seen_bytes"), F.col("total_bytes"), F.lit(0)).alias("file_bytes"),
+                F.when(exec_mime_cond | exec_ext_cond, 1).otherwise(0).alias("is_exec"),
+            )
+            .groupBy("uid")
+            .agg(
+                F.count("*").alias("file_transfer_count"),
+                F.sum("file_bytes").alias("file_total_bytes"),
+                F.max("is_exec").alias("file_has_executable"),
+            )
+        )
+    df = _join_or_defaults(df, files_agg, {
+        "file_transfer_count": F.lit(0),
+        "file_total_bytes": F.lit(0),
+        "file_has_executable": F.lit(0),
+    })
+
+    # 6. Weird / Protocol Anomalies (weird.log)
+    weird_agg = None
+    if _has_rows(logs, "weird"):
+        weird_agg = (
+            logs["weird"]
+            .filter(F.col("uid").isNotNull())
+            .groupBy("uid")
+            .agg(
+                F.count("*").alias("weird_event_count"),
+                F.max(F.when(F.col("notice") == True, 1).otherwise(0)).alias("weird_has_notice"),
+            )
+        )
+    df = _join_or_defaults(df, weird_agg, {
+        "weird_event_count": F.lit(0),
+        "weird_has_notice": F.lit(0),
+    })
+
+    # 7. FTP (ftp.log)
+    ftp_agg = None
+    if _has_rows(logs, "ftp"):
+        ftp_agg = logs["ftp"].groupBy("uid").agg(
+            F.count("*").alias("ftp_cmd_count"),
+            F.max(F.when(F.col("reply_code") >= 400, 1).otherwise(0)).alias("is_ftp_error"),
+            F.max(F.when(F.upper(F.coalesce(F.col("command"), F.lit(""))).isin("USER", "PASS"), 1).otherwise(0)).alias("ftp_has_login"),
+        )
+    df = _join_or_defaults(df, ftp_agg, {
+        "ftp_cmd_count": F.lit(0),
+        "is_ftp_error": F.lit(0),
+        "ftp_has_login": F.lit(0),
+    })
+
+    # 8. SSH (ssh.log)
+    ssh_agg = None
+    if _has_rows(logs, "ssh"):
+        ssh_agg = logs["ssh"].groupBy("uid").agg(
+            F.count("*").alias("ssh_session_count"),
+            F.max(F.coalesce(F.col("auth_attempts"), F.lit(0))).alias("ssh_auth_attempts"),
+            F.max(F.when(F.col("auth_success") == False, 1).otherwise(0)).alias("is_ssh_auth_failed"),
+        )
+    df = _join_or_defaults(df, ssh_agg, {
+        "ssh_session_count": F.lit(0),
+        "ssh_auth_attempts": F.lit(0),
+        "is_ssh_auth_failed": F.lit(0),
+    })
+
+    # 9. SMB Files (smb_files.log)
+    smb_agg = None
+    if _has_rows(logs, "smb_files"):
+        smb_agg = logs["smb_files"].groupBy("uid").agg(
+            F.count("*").alias("smb_file_ops_count"),
+            F.sum(F.coalesce(F.col("size"), F.lit(0))).alias("smb_total_file_bytes"),
+            F.max(F.when(F.col("action").isin("SMB::FILE_DELETE", "SMB::FILE_RENAME"), 1).otherwise(0)).alias("smb_has_modify_op"),
+        )
+    df = _join_or_defaults(df, smb_agg, {
+        "smb_file_ops_count": F.lit(0),
+        "smb_total_file_bytes": F.lit(0),
+        "smb_has_modify_op": F.lit(0),
+    })
+
+    # 10. SMB Mapping (smb_mapping.log)
+    smb_map_agg = None
+    if _has_rows(logs, "smb_mapping"):
+        smb_map_agg = logs["smb_mapping"].groupBy("uid").agg(
+            F.count("*").alias("smb_mapping_count"),
+            F.max(F.when(F.upper(F.coalesce(F.col("path"), F.lit(""))).rlike(r"\\(ADMIN\$|C\$|IPC\$)$"), 1).otherwise(0)).alias("smb_has_admin_share"),
+        )
+    df = _join_or_defaults(df, smb_map_agg, {
+        "smb_mapping_count": F.lit(0),
+        "smb_has_admin_share": F.lit(0),
+    })
+
+    # 11. DCE-RPC (dce_rpc.log)
+    dcerpc_agg = None
+    if _has_rows(logs, "dce_rpc"):
+        dcerpc_agg = logs["dce_rpc"].groupBy("uid").agg(
+            F.count("*").alias("dcerpc_call_count"),
+        )
+    df = _join_or_defaults(df, dcerpc_agg, {
+        "dcerpc_call_count": F.lit(0),
+    })
+
+    # 12. Kerberos (kerberos.log)
+    krb_agg = None
+    if _has_rows(logs, "kerberos"):
+        krb_agg = logs["kerberos"].groupBy("uid").agg(
+            F.count("*").alias("krb_req_count"),
+            F.max(F.when(F.col("success") == False, 1).otherwise(0)).alias("is_krb_failed"),
+        )
+    df = _join_or_defaults(df, krb_agg, {
+        "krb_req_count": F.lit(0),
+        "is_krb_failed": F.lit(0),
+    })
+
+    # 13. NTLM (ntlm.log)
+    ntlm_agg = None
+    if _has_rows(logs, "ntlm"):
+        ntlm_agg = logs["ntlm"].groupBy("uid").agg(
+            F.count("*").alias("ntlm_auth_count"),
+            F.max(F.when(F.col("success") == False, 1).otherwise(0)).alias("is_ntlm_failed"),
+        )
+    df = _join_or_defaults(df, ntlm_agg, {
+        "ntlm_auth_count": F.lit(0),
+        "is_ntlm_failed": F.lit(0),
+    })
+
+    # 14. LDAP (ldap.log)
+    ldap_agg = None
+    if _has_rows(logs, "ldap"):
+        ldap_err_cond = (
+            F.col("result").isNotNull()
+            & (F.size("result") > 0)
+            & (~F.array_contains(F.col("result"), "success"))
+        )
+        ldap_agg = logs["ldap"].groupBy("uid").agg(
+            F.count("*").alias("ldap_msg_count"),
+            F.max(F.when(ldap_err_cond, 1).otherwise(0)).alias("is_ldap_error"),
+        )
+    df = _join_or_defaults(df, ldap_agg, {
+        "ldap_msg_count": F.lit(0),
+        "is_ldap_error": F.lit(0),
+    })
+
+    # 15. LDAP Search (ldap_search.log)
+    ldap_search_agg = None
+    if _has_rows(logs, "ldap_search"):
+        ldap_search_agg = logs["ldap_search"].groupBy("uid").agg(
+            F.count("*").alias("ldap_search_count"),
+            F.sum(F.coalesce(F.col("result_count"), F.lit(0))).alias("ldap_total_results"),
+        )
+    df = _join_or_defaults(df, ldap_search_agg, {
+        "ldap_search_count": F.lit(0),
+        "ldap_total_results": F.lit(0),
+    })
+
+    return df.select(
+        "event_time",
+        "uid",
         F.col("`id.orig_h`").alias("orig_h"),
         F.col("`id.resp_h`").alias("resp_h"),
         F.col("`id.orig_p`").alias("orig_p"),
@@ -81,40 +271,67 @@ def run(logs: dict):
         F.col("orig_pkts_clean").alias("orig_pkts"),
         F.col("resp_pkts_clean").alias("resp_pkts"),
         F.col("missed_bytes_clean").alias("missed_bytes"),
-        "conn_state", "is_conn_failed",
-        "fwd_pkt_len_mean", "bwd_pkt_len_mean", "down_up_ratio",
-        "orig_to_resp_pkt_ratio", "flow_byts_s", "flow_pkts_s",
-        "syn_flag_cnt", "fin_flag_cnt", "rst_flag_cnt", "ack_flag_cnt",
-        "psh_flag_cnt", "urg_flag_cnt",
-        # Nhóm thống kê vi mô gói tin
-        F.coalesce(F.col("pkt_len_min"), F.lit(0)).alias("pkt_len_min"),
-        F.coalesce(F.col("pkt_len_max"), F.lit(0)).alias("pkt_len_max"),
-        F.coalesce(F.col("pkt_len_mean"), F.lit(0.0)).alias("pkt_len_mean"),
-        F.coalesce(F.col("pkt_len_std"), F.lit(0.0)).alias("pkt_len_std"),
-        F.coalesce(F.col("iat_min"), F.lit(0.0)).alias("iat_min"),
-        F.coalesce(F.col("iat_max"), F.lit(0.0)).alias("iat_max"),
-        F.coalesce(F.col("iat_mean"), F.lit(0.0)).alias("iat_mean"),
-        F.coalesce(F.col("iat_std"), F.lit(0.0)).alias("iat_std"),
-        F.coalesce(F.col("init_fwd_win_bytes"), F.lit(-1)).alias("init_fwd_win_bytes"),
-        F.coalesce(F.col("init_bwd_win_bytes"), F.lit(-1)).alias("init_bwd_win_bytes"),
-        F.coalesce(F.col("fwd_header_bytes"), F.lit(0)).alias("fwd_header_bytes"),
-        F.coalesce(F.col("bwd_header_bytes"), F.lit(0)).alias("bwd_header_bytes"),
-        # Nhóm giao thức Internet
-        F.coalesce(F.col("dns_query_count"), F.lit(0)).alias("dns_query_count"),
-        F.coalesce(F.col("is_dns_error"), F.lit(0)).alias("is_dns_error"),
-        F.coalesce(F.col("dns_max_query_len"), F.lit(0)).alias("dns_max_query_len"),
-        F.coalesce(F.col("http_req_count"), F.lit(0)).alias("http_req_count"),
-        F.coalesce(F.col("is_http_error"), F.lit(0)).alias("is_http_error"),
-        F.coalesce(F.col("http_max_uri_len"), F.lit(0)).alias("http_max_uri_len"),
-        F.coalesce(F.col("is_obsolete_tls"), F.lit(0)).alias("is_obsolete_tls"),
-        F.coalesce(F.col("ssl_has_sni"), F.lit(0)).alias("ssl_has_sni"),
-        F.coalesce(F.col("is_ssl_cert_invalid"), F.lit(0)).alias("is_ssl_cert_invalid"),
-        # Nhóm giao thức nội bộ
-        F.coalesce(F.col("smb_file_ops_count"), F.lit(0)).alias("smb_file_ops_count"),
-        F.coalesce(F.col("smb_total_file_bytes"), F.lit(0)).alias("smb_total_file_bytes"),
-        F.coalesce(F.col("smb_has_modify_op"), F.lit(0)).alias("smb_has_modify_op"),
-        F.coalesce(F.col("krb_req_count"), F.lit(0)).alias("krb_req_count"),
-        F.coalesce(F.col("is_krb_failed"), F.lit(0)).alias("is_krb_failed"),
-        F.coalesce(F.col("ntlm_auth_count"), F.lit(0)).alias("ntlm_auth_count"),
-        F.coalesce(F.col("is_ntlm_failed"), F.lit(0)).alias("is_ntlm_failed"),
+        "conn_state",
+        "is_conn_failed",
+        "fwd_pkt_len_mean",
+        "bwd_pkt_len_mean",
+        "down_up_ratio",
+        "orig_to_resp_pkt_ratio",
+        "flow_byts_s",
+        "flow_pkts_s",
+        "syn_flag_cnt",
+        "fin_flag_cnt",
+        "rst_flag_cnt",
+        "ack_flag_cnt",
+        "psh_flag_cnt",
+        "urg_flag_cnt",
+        # Nhóm thống kê vi mô gói tin (flow_stats)
+        "pkt_len_min",
+        "pkt_len_max",
+        "pkt_len_mean",
+        "pkt_len_std",
+        "iat_min",
+        "iat_max",
+        "iat_mean",
+        "iat_std",
+        "init_fwd_win_bytes",
+        "init_bwd_win_bytes",
+        "fwd_header_bytes",
+        "bwd_header_bytes",
+        # Nhóm giao thức Core L7
+        "dns_query_count",
+        "is_dns_error",
+        "dns_max_query_len",
+        "http_req_count",
+        "is_http_error",
+        "http_max_uri_len",
+        "is_obsolete_tls",
+        "ssl_has_sni",
+        "is_ssl_cert_invalid",
+        "file_transfer_count",
+        "file_total_bytes",
+        "file_has_executable",
+        "weird_event_count",
+        "weird_has_notice",
+        "ftp_cmd_count",
+        "is_ftp_error",
+        "ftp_has_login",
+        "ssh_session_count",
+        "ssh_auth_attempts",
+        "is_ssh_auth_failed",
+        # Nhóm giao thức nội bộ doanh nghiệp (Enterprise AD)
+        "smb_file_ops_count",
+        "smb_total_file_bytes",
+        "smb_has_modify_op",
+        "smb_mapping_count",
+        "smb_has_admin_share",
+        "dcerpc_call_count",
+        "krb_req_count",
+        "is_krb_failed",
+        "ntlm_auth_count",
+        "is_ntlm_failed",
+        "ldap_msg_count",
+        "is_ldap_error",
+        "ldap_search_count",
+        "ldap_total_results",
     )
