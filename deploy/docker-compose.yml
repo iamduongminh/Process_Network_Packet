@@ -12,9 +12,6 @@ services:
       - "9001:9001"   # Web Console UI
     entrypoint: ["/bin/sh", "-c", "mkdir -p /data/${WAREHOUSE_BUCKET} && exec minio server /data --console-address ':9001'"]
     volumes:
-      # Blind Mount:
-      # - ./data/minio:/data
-      # Named Volume:
       - minio_data:/data
     mem_limit: 1g
     cpus: "1.0"
@@ -29,13 +26,37 @@ services:
         aliases:
           - ${WAREHOUSE_BUCKET}.minio
 
-  # 2. Apache Iceberg REST Catalog
+  # 2. PostgreSQL Backend cho Iceberg REST Catalog
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    container_name: nids-postgres
+    environment:
+      POSTGRES_DB: ${ICEBERG_PG_DB:-iceberg_catalog}
+      POSTGRES_USER: ${ICEBERG_PG_USER:-iceberg}
+      POSTGRES_PASSWORD: ${ICEBERG_PG_PASSWORD:-iceberg_password}
+    ports:
+      - "${ICEBERG_PG_PORT:-5433}:5432"   # Cổng 5433 trên host để mở qua pgAdmin 4
+    volumes:
+      - postgres_catalog_data:/var/lib/postgresql/data
+    mem_limit: 512m
+    cpus: "0.5"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ICEBERG_PG_USER:-iceberg} -d ${ICEBERG_PG_DB:-iceberg_catalog}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - nids_net
+
+  # 3. Apache Iceberg REST Catalog (JDBC PostgreSQL Backend)
   iceberg-rest:
     image: ${ICEBERG_REST_IMAGE}
     container_name: nids-iceberg-rest
-    user: "${UID:-1000}:${GID:-1000}"
     depends_on:
       minio:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     environment:
       AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
@@ -45,14 +66,11 @@ services:
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
       CATALOG_S3_ENDPOINT: http://minio:9000
       CATALOG_S3_PATH__STYLE__ACCESS: "true"
-      CATALOG_URI: jdbc:sqlite:/var/lib/iceberg-rest/catalog.db
+      CATALOG_URI: jdbc:postgresql://postgres:5432/${ICEBERG_PG_DB:-iceberg_catalog}
+      CATALOG_JDBC_USER: ${ICEBERG_PG_USER:-iceberg}
+      CATALOG_JDBC_PASSWORD: ${ICEBERG_PG_PASSWORD:-iceberg_password}
     ports:
       - "8181:8181"
-      # Blind Mount thay vì Named Volume
-      # Nếu dùng Named Volume, Docker gán quyền theo Image (non-root) => Permission Denied
-    volumes:
-      # - iceberg_catalog_data:/var/lib/iceberg-rest
-      - ./data/iceberg-catalog:/var/lib/iceberg-rest
     mem_limit: 512m
     cpus: "0.5"
     healthcheck:
@@ -65,7 +83,7 @@ services:
     networks:
       - nids_net
 
-  # 3. Trino Distributed SQL Query Engine
+  # 4. Trino Distributed SQL Query Engine
   trino:
     image: ${TRINO_IMAGE}
     container_name: nids-trino
@@ -77,7 +95,6 @@ services:
     ports:
       - "8383:8080"   # Trino Web UI & JDBC/SQLAlchemy endpoint
     volumes:
-      # - ./trino/etc:/etc/trino:ro
       - ./trino/etc:/usr/lib/trino/etc:ro
       - ./trino/catalog:/etc/trino/catalog:ro
     mem_limit: 2560m
@@ -92,7 +109,7 @@ services:
     networks:
       - nids_net
 
-  # 4. Superset One-Shot Init (Tự động migrate DB & tạo tài khoản admin)
+  # 5. Superset One-Shot Init
   superset-init:
     build:
       context: ./superset
@@ -116,7 +133,7 @@ services:
     networks:
       - nids_net
 
-  # 5. Apache Superset BI Visualization
+  # 6. Apache Superset BI Visualization
   superset:
     build:
       context: ./superset
@@ -148,5 +165,5 @@ networks:
 
 volumes:
   minio_data:
-  # iceberg_catalog_data:
+  postgres_catalog_data:
   superset_home:
