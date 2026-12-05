@@ -191,6 +191,23 @@ class BronzeGovernanceManager:
         self._ensure_manifest_table()
         self._ensure_lineage_table()
 
+    def _bronze_table_properties(self, domain: str) -> Dict[str, str]:
+        return {
+            "format-version": "2",
+            "write.parquet.compression-codec": "zstd",
+            "write.metadata.delete-after-commit.enabled": "true",
+            "write.metadata.previous-versions-max": "5",
+            "history.expire.min-snapshots-to-keep": "5",
+            "history.expire.max-snapshot-age-ms": str(7 * 86400 * 1000),
+            "governance.layer": "bronze",
+            "governance.owner": "data-engineering-nids",
+            "governance.domain": domain,
+        }
+
+    def _sync_table_properties(self, table_name: str, props: Dict[str, str]) -> None:
+        props_sql = ", ".join(f"'{k}' = '{v}'" for k, v in props.items())
+        self.spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ({props_sql})")
+
     def _sync_table_schema(self, table_name: str, schema: StructType) -> None:
         existing_cols = {f.name for f in self.spark.table(table_name).schema.fields}
         missing_cols = [
@@ -203,35 +220,29 @@ class BronzeGovernanceManager:
 
     def _ensure_manifest_table(self) -> None:
         self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.bronze")
+        props = self._bronze_table_properties("ingestion-manifest")
         if not self.spark.catalog.tableExists(self.manifest_table):
             empty_df = self.spark.createDataFrame([], MANIFEST_SCHEMA)
-            (
-                empty_df.writeTo(self.manifest_table)
-                .tableProperty("format-version", "2")
-                .tableProperty("write.parquet.compression-codec", "zstd")
-                .tableProperty("write.metadata.delete-after-commit.enabled", "true")
-                .tableProperty("write.metadata.previous-versions-max", "3")
-                .partitionedBy(F.col("ingest_date"))
-                .create()
-            )
+            writer = empty_df.writeTo(self.manifest_table)
+            for k, v in props.items():
+                writer = writer.tableProperty(k, v)
+            writer.partitionedBy(F.col("ingest_date")).create()
         else:
             self._sync_table_schema(self.manifest_table, MANIFEST_SCHEMA)
+            self._sync_table_properties(self.manifest_table, props)
 
     def _ensure_lineage_table(self) -> None:
         self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.bronze")
+        props = self._bronze_table_properties("pipeline-lineage")
         if not self.spark.catalog.tableExists(self.lineage_table):
             empty_df = self.spark.createDataFrame([], PIPELINE_LINEAGE_SCHEMA)
-            (
-                empty_df.writeTo(self.lineage_table)
-                .tableProperty("format-version", "2")
-                .tableProperty("write.parquet.compression-codec", "zstd")
-                .tableProperty("write.metadata.delete-after-commit.enabled", "true")
-                .tableProperty("write.metadata.previous-versions-max", "3")
-                .partitionedBy(F.col("ingest_date"))
-                .create()
-            )
+            writer = empty_df.writeTo(self.lineage_table)
+            for k, v in props.items():
+                writer = writer.tableProperty(k, v)
+            writer.partitionedBy(F.col("ingest_date")).create()
         else:
             self._sync_table_schema(self.lineage_table, PIPELINE_LINEAGE_SCHEMA)
+            self._sync_table_properties(self.lineage_table, props)
 
     def check_duplicate(self, pcap_sha256: str) -> Optional[Dict[str, str]]:
         rows = (
@@ -437,9 +448,8 @@ class BronzeGovernanceManager:
         full_table = f"{self.catalog}.{namespace}.{table_name}"
         if not self.spark.catalog.tableExists(full_table):
             return None
-        snapshot_table = f'{self.catalog}.{namespace}."{table_name}$snapshots"'
         rows = self.spark.sql(
-            f"SELECT snapshot_id FROM {snapshot_table} ORDER BY committed_at DESC LIMIT 1"
+            f"SELECT snapshot_id FROM {full_table}.snapshots ORDER BY committed_at DESC LIMIT 1"
         ).collect()
         return int(rows[0]["snapshot_id"]) if rows else None
 

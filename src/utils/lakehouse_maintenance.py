@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from configs.zeek_schemas import BRONZE_DIR
+from configs.pipeline_config import BRONZE_DIR
 from src.utils.spark_session import (
     get_spark_session,
     CATALOG_URI,

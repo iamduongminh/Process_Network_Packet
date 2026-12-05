@@ -64,7 +64,8 @@ def get_spark_session(app_name: str = "NIDS_Batch_Pipeline") -> SparkSession:
         .config("spark.sql.catalog.iceberg.s3.access-key-id", MINIO_USER)
         .config("spark.sql.catalog.iceberg.s3.secret-access-key", MINIO_PASSWORD)
         .config("spark.sql.catalog.iceberg.client.region", MINIO_REGION)
-        # Cấu hình Hadoop S3A (AWS SDK v1)
+        # Cấu hình Hadoop S3A (AWS SDK v1) & ánh xạ scheme s3:// cho thủ tục bảo trì Iceberg
+        .config("spark.hadoop.fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT)
         .config("spark.hadoop.fs.s3a.access.key", MINIO_USER)
         .config("spark.hadoop.fs.s3a.secret.key", MINIO_PASSWORD)

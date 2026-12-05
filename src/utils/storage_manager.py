@@ -17,7 +17,6 @@ DIM_PRIMARY_KEYS = {
     "dim_protocol": ["protocol_key"],
 }
 
-# Quy chuẩn thứ tự sắp xếp vật lý (Write Sort Order) giúp tối ưu min/max pruning trong metadata Iceberg
 TABLE_SORT_ORDERS = {
     "silver.unified_flows": ["capture_source", "event_time"],
     "gold.fact_flows": ["capture_source", "traffic_direction", "event_time"],
@@ -114,7 +113,7 @@ class MedallionStorageManager:
         }
 
     def _apply_table_governance(self, full_table: str, namespace: str, table_name: str, df_cols: List[str]) -> None:
-        """Đồng bộ TBLPROPERTIES và Write Sort Order trên bảng Iceberg (kể cả khi append)."""
+        """Đồng bộ TBLPROPERTIES và Write Sort Order trên bảng Iceberg."""
         props = self._build_governance_properties(namespace)
         props_sql = ", ".join(f"'{k}' = '{v}'" for k, v in props.items())
         self.spark.sql(f"ALTER TABLE {full_table} SET TBLPROPERTIES ({props_sql})")
@@ -179,22 +178,28 @@ class MedallionStorageManager:
 
         table_key = f"{namespace}.{table_name}"
         sort_cols = [c for c in TABLE_SORT_ORDERS.get(table_key, []) if c in df.columns]
-        df_to_write = df.sortWithinPartitions(*sort_cols).coalesce(1) if sort_cols else df.coalesce(1)
+        # Coalesce trước khi sortWithinPartitions để giữ nguyên thứ tự sắp xếp và tận dụng 2 nhân CPU
+        target_parts = 1 if table_name.startswith("dim_") else 2
+        df_to_write = (
+            df.coalesce(target_parts).sortWithinPartitions(*sort_cols)
+            if sort_cols
+            else df.coalesce(target_parts)
+        )
 
         writer = df_to_write.writeTo(full_table)
-        for k, v in props.items():
-            writer = writer.tableProperty(k, v)
 
-        if partition_cols:
-            valid_cols = [F.col(c) for c in partition_cols if c in df.columns]
-            if valid_cols:
-                writer = writer.partitionedBy(*valid_cols)
+        if not self.spark.catalog.tableExists(full_table) or write_mode == "overwrite":
+            for k, v in props.items():
+                writer = writer.tableProperty(k, v)
+            if partition_cols:
+                valid_cols = [F.col(c) for c in partition_cols if c in df.columns]
+                if valid_cols:
+                    writer = writer.partitionedBy(*valid_cols)
 
-        if not self.spark.catalog.tableExists(full_table):
-            writer.create()
-            self._apply_table_governance(full_table, namespace, table_name, df.columns)
-        elif write_mode == "overwrite":
-            writer.createOrReplace()
+            if not self.spark.catalog.tableExists(full_table):
+                writer.create()
+            else:
+                writer.createOrReplace()
             self._apply_table_governance(full_table, namespace, table_name, df.columns)
         else:
             self._sync_iceberg_schema(full_table, df_to_write)
