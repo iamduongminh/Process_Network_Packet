@@ -9,7 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
 from botocore.client import Config
@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.types import (
     DoubleType,
+    IntegerType,
     LongType,
     StringType,
     StructField,
@@ -51,6 +52,8 @@ MANIFEST_SCHEMA = StructType([
     StructField("error_message", StringType(), True),
     StructField("source_tool", StringType(), True),
     StructField("schema_profile", StringType(), True),
+    StructField("dedup_window_us", IntegerType(), True),
+    StructField("dedup_stats_json", StringType(), True),
 ])
 
 PIPELINE_LINEAGE_SCHEMA = StructType([
@@ -69,6 +72,7 @@ PIPELINE_LINEAGE_SCHEMA = StructType([
     StructField("completed_at", TimestampType(), False),
     StructField("ingest_date", StringType(), False),
     StructField("duration_seconds", DoubleType(), False),
+    StructField("dq_anomaly_summary_json", StringType(), True),
 ])
 
 
@@ -148,7 +152,7 @@ class BronzeGovernanceManager:
         self.catalog = catalog_name
         self.manifest_table = f"{self.catalog}.bronze.ingestion_manifest"
         self.lineage_table = f"{self.catalog}.bronze.pipeline_lineage"
-        self.data_model_version = os.getenv("DATA_MODEL_VERSION", "dm_v1.0")
+        self.data_model_version = os.getenv("DATA_MODEL_VERSION", "dm_v2.0")
 
         self.bucket_name = os.getenv("WAREHOUSE_BUCKET", "warehouse")
         self.bronze_prefix = os.getenv("BRONZE_PREFIX", "bronze").strip("/")
@@ -216,6 +220,7 @@ class BronzeGovernanceManager:
             if field.name not in existing_cols
         ]
         if missing_cols:
+            print(f"  [Schema Evolution] Adding columns to {table_name}: {missing_cols}")
             self.spark.sql(f"ALTER TABLE {table_name} ADD COLUMNS ({', '.join(missing_cols)})")
 
     def _ensure_manifest_table(self) -> None:
@@ -244,20 +249,61 @@ class BronzeGovernanceManager:
             self._sync_table_schema(self.lineage_table, PIPELINE_LINEAGE_SCHEMA)
             self._sync_table_properties(self.lineage_table, props)
 
-    def check_duplicate(self, pcap_sha256: str) -> Optional[Dict[str, str]]:
+    def check_duplicate(
+        self,
+        pcap_sha256: str,
+        zeek_filter_sha256: Optional[str] = None,
+        dedup_window_us: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Kiểm tra trùng lặp theo pcap_sha256 (mã băm file .pcap gốc) và cấu hình trích xuất."""
         rows = (
             self.spark.table(self.manifest_table)
             .filter((F.col("pcap_sha256") == pcap_sha256) & (F.col("status") == "SUCCESS"))
-            .select("batch_id", "ingested_at", "bronze_s3_uri")
-            .limit(1)
+            .select(
+                "batch_id",
+                "ingested_at",
+                "bronze_s3_uri",
+                "zeek_filter_sha256",
+                "dedup_window_us",
+            )
+            .orderBy(F.col("ingested_at").desc())
             .collect()
         )
-        if rows:
+        if not rows:
+            return None
+
+        if zeek_filter_sha256 is None and dedup_window_us is None:
+            r = rows[0]
             return {
-                "batch_id": rows[0]["batch_id"],
-                "ingested_at": str(rows[0]["ingested_at"]),
-                "bronze_s3_uri": rows[0]["bronze_s3_uri"],
+                "batch_id": r["batch_id"],
+                "ingested_at": str(r["ingested_at"]),
+                "bronze_s3_uri": r["bronze_s3_uri"],
+                "zeek_filter_sha256": r["zeek_filter_sha256"],
+                "dedup_window_us": int(r["dedup_window_us"]) if r["dedup_window_us"] is not None else 0,
             }
+
+        target_dedup = int(dedup_window_us) if dedup_window_us is not None else None
+        for r in rows:
+            row_dedup = int(r["dedup_window_us"]) if r["dedup_window_us"] is not None else 0
+            filter_ok = (zeek_filter_sha256 is None) or (r["zeek_filter_sha256"] == zeek_filter_sha256)
+            dedup_ok = (target_dedup is None) or (row_dedup == target_dedup)
+            if filter_ok and dedup_ok:
+                return {
+                    "batch_id": r["batch_id"],
+                    "ingested_at": str(r["ingested_at"]),
+                    "bronze_s3_uri": r["bronze_s3_uri"],
+                    "zeek_filter_sha256": r["zeek_filter_sha256"],
+                    "dedup_window_us": row_dedup,
+                }
+
+        latest = rows[0]
+        latest_dedup = int(latest["dedup_window_us"]) if latest["dedup_window_us"] is not None else 0
+        print(
+            f"  [Bronze Governance] WARNING: pcap_sha256 matched prior batch {latest['batch_id'][:8]}..., "
+            f"but extraction config changed (filter={latest['zeek_filter_sha256'][:8]} -> "
+            f"{(zeek_filter_sha256 or 'any')[:8]}, dedup_window_us={latest_dedup} -> "
+            f"{target_dedup if target_dedup is not None else 'any'}). Proceeding with re-ingestion."
+        )
         return None
 
     def validate_bronze_logs(self, local_bronze_dir: str) -> Tuple[bool, Dict[str, int], Optional[str]]:
@@ -346,6 +392,33 @@ class BronzeGovernanceManager:
             )
             return s3_key
 
+    def _upload_dedup_stats(
+        self,
+        local_bronze_dir: str,
+        s3_prefix: str,
+        dedup_stats: Optional[Dict[str, Any]],
+        s3_metadata: Dict[str, str],
+    ) -> None:
+        dedup_json_path = Path(local_bronze_dir) / "dedup_stats.json"
+        if dedup_json_path.exists():
+            self.s3_client.upload_file(
+                Filename=str(dedup_json_path),
+                Bucket=self.bucket_name,
+                Key=f"{s3_prefix}/dedup_stats.json",
+                ExtraArgs={
+                    "ContentType": "application/json",
+                    "Metadata": s3_metadata,
+                },
+            )
+        elif dedup_stats is not None:
+            self.s3_client.put_object(
+                Bucket=self.bucket_name,
+                Key=f"{s3_prefix}/dedup_stats.json",
+                Body=json.dumps(dedup_stats, indent=2).encode("utf-8"),
+                ContentType="application/json",
+                Metadata=s3_metadata,
+            )
+
     def archive_to_minio_append_only(
         self,
         local_bronze_dir: str,
@@ -355,6 +428,8 @@ class BronzeGovernanceManager:
         pcap_sha256: str,
         schema_profile: str = "pcap",
         batch_id: Optional[str] = None,
+        dedup_window_us: int = 0,
+        dedup_stats: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str]:
         """Kiểm tra chất lượng log Zeek, nén Gzip mức nhẹ, đẩy Append-Only lên MinIO và ghi Manifest."""
         now_utc = datetime.now(timezone.utc)
@@ -366,6 +441,22 @@ class BronzeGovernanceManager:
         source_file = os.path.basename(pcap_path)
         zeek_filter_sha256 = compute_sha256(zeek_filter_path) if os.path.exists(zeek_filter_path) else "none"
 
+        # Tự động nạp dedup_stats.json nếu pcap_extractor đã ghi xuống local_bronze_dir
+        dedup_json_path = Path(local_bronze_dir) / "dedup_stats.json"
+        if dedup_stats is None and dedup_json_path.exists():
+            try:
+                with open(dedup_json_path, "r", encoding="utf-8") as f:
+                    dedup_stats = json.load(f)
+            except Exception:
+                dedup_stats = None
+
+        effective_dedup_window_us = (
+            int(dedup_stats.get("dedup_window_us", dedup_window_us))
+            if isinstance(dedup_stats, dict)
+            else int(dedup_window_us)
+        )
+        dedup_stats_json = json.dumps(dedup_stats) if dedup_stats is not None else None
+
         is_valid, record_counts, err_msg = self.validate_bronze_logs(local_bronze_dir)
         files_to_upload = [f for f in Path(local_bronze_dir).glob("*.log") if f.stat().st_size > 0] if is_valid else []
 
@@ -374,6 +465,13 @@ class BronzeGovernanceManager:
             for f in Path(local_bronze_dir).glob("*.log"):
                 if f.stat().st_size > 0:
                     self.s3_client.upload_file(str(f), self.bucket_name, f"{quarantine_target}/{f.name}")
+            if dedup_json_path.exists():
+                self.s3_client.upload_file(
+                    str(dedup_json_path),
+                    self.bucket_name,
+                    f"{quarantine_target}/dedup_stats.json",
+                    ExtraArgs={"ContentType": "application/json"},
+                )
             quarantine_uri = f"s3a://{self.bucket_name}/{quarantine_target}"
             self._append_manifest_record(
                 batch_id=batch_id,
@@ -390,6 +488,8 @@ class BronzeGovernanceManager:
                 error_message=err_msg,
                 source_tool="zeek",
                 schema_profile=schema_profile,
+                dedup_window_us=effective_dedup_window_us,
+                dedup_stats_json=dedup_stats_json,
             )
             shutil.rmtree(local_bronze_dir, ignore_errors=True)
             raise ValueError(f"[Bronze Quarantine] Batch {batch_id} rejected: {err_msg} (Moved to {quarantine_uri})")
@@ -404,6 +504,7 @@ class BronzeGovernanceManager:
             "source-tool": "zeek",
             "schema-profile": schema_profile,
             "zeek-filter-sha256": zeek_filter_sha256,
+            "dedup-window-us": str(effective_dedup_window_us),
             "pipeline-version": self.pipeline_version,
             "ingested-at": now_utc.isoformat(),
         }
@@ -415,6 +516,8 @@ class BronzeGovernanceManager:
             ]
             for fut in futures:
                 fut.result()
+
+        self._upload_dedup_stats(local_bronze_dir, target_prefix, dedup_stats, s3_metadata)
 
         bronze_s3_uri = f"s3a://{self.bucket_name}/{target_prefix}"
 
@@ -433,14 +536,19 @@ class BronzeGovernanceManager:
             error_message=None,
             source_tool="zeek",
             schema_profile=schema_profile,
+            dedup_window_us=effective_dedup_window_us,
+            dedup_stats_json=dedup_stats_json,
         )
 
         fmt_label = "Gzip" if self.enable_gzip else "raw"
-        print(f"  [Bronze -> MinIO] Archived {len(files_to_upload)} {fmt_label} Zeek log(s): {bronze_s3_uri}")
+        dedup_note = " + dedup_stats.json" if (dedup_stats is not None or dedup_json_path.exists()) else ""
+        print(f"  [Bronze -> MinIO] Archived {len(files_to_upload)} {fmt_label} Zeek log(s){dedup_note}: {bronze_s3_uri}")
         return bronze_s3_uri, batch_id
 
     def _append_manifest_record(self, **kwargs) -> None:
         kwargs["pipeline_version"] = self.pipeline_version
+        kwargs.setdefault("dedup_window_us", 0)
+        kwargs.setdefault("dedup_stats_json", None)
         df_record = self.spark.createDataFrame([kwargs], schema=MANIFEST_SCHEMA)
         df_record.coalesce(1).writeTo(self.manifest_table).append()
 
@@ -464,6 +572,7 @@ class BronzeGovernanceManager:
         gold_fact_counts: Dict[str, int],
         gold_dim_counts: Dict[str, int],
         duration_seconds: float,
+        dq_anomaly_summary: Optional[Dict[str, Any]] = None,
     ) -> None:
         now_utc = datetime.now(timezone.utc)
         silver_snapshot_id = self.get_latest_snapshot_id("silver", "unified_flows")
@@ -484,6 +593,7 @@ class BronzeGovernanceManager:
             "completed_at": now_utc,
             "ingest_date": now_utc.strftime("%Y-%m-%d"),
             "duration_seconds": round(float(duration_seconds), 2),
+            "dq_anomaly_summary_json": json.dumps(dq_anomaly_summary) if dq_anomaly_summary is not None else None,
         }
         df_record = self.spark.createDataFrame([record], schema=PIPELINE_LINEAGE_SCHEMA)
         df_record.coalesce(1).writeTo(self.lineage_table).append()

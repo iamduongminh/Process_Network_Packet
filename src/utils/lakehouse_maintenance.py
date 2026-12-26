@@ -20,6 +20,7 @@ from src.utils.bronze_governance import BronzeGovernanceManager
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MANAGED_NAMESPACES = ["bronze", "silver", "gold"]
+MIN_ORPHAN_RETENTION_HOURS = 24
 
 
 def create_baseline_tag(spark, tag_name: str, catalog: str = "iceberg") -> None:
@@ -88,7 +89,7 @@ def inspect_postgres_catalog_pointers() -> List[Dict[str, Any]]:
                             "catalog": "rest_backend",
                             "namespace": ns,
                             "table": ident.get("name"),
-                            "metadata_location": "N/A (install psycopg2-binary to inspect pointer)",
+                            "metadata_location": "Unavailable via REST API (install psycopg2-binary to inspect pointer)",
                         })
             except Exception:
                 continue
@@ -103,19 +104,23 @@ def inspect_lakehouse_metadata(spark, catalog: str = "iceberg", output_json: Opt
     Thu thập và hiển thị báo cáo Metadata Observability toàn diện:
     - Con trỏ catalog trên PostgreSQL
     - Số lượng snapshot, danh sách tags/branches ($refs)
-    - Tổng số data files, manifest files, dung lượng lưu trữ và cảnh báo small-file bloat
+    - Tổng số data files, phân vùng, dung lượng lưu trữ và cảnh báo small-file bloat theo phân vùng
     - Thống kê phân vùng của bảng fact_flows
     """
-    print("\n" + "=" * 78)
+    print("\n" + "=" * 86)
     print("ICEBERG METADATA & CATALOG OBSERVABILITY REPORT")
-    print("=" * 78)
+    print("=" * 86)
 
     pg_pointers = inspect_postgres_catalog_pointers()
     if pg_pointers:
         print(f"[1] Catalog Backend Pointers ({pg_pointers[0]['source']}): {len(pg_pointers)} tables registered")
         for p in pg_pointers:
-            meta_file = os.path.basename(p["metadata_location"]) if p["metadata_location"] else "None"
-            print(f"    - {p['namespace']}.{p['table']:<22} -> {meta_file}")
+            loc = p.get("metadata_location")
+            if p["source"] == "postgresql" and loc:
+                meta_display = os.path.basename(loc)
+            else:
+                meta_display = loc or "None"
+            print(f"    - {p['namespace']}.{p['table']:<22} -> {meta_display}")
 
     report: Dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -124,7 +129,7 @@ def inspect_lakehouse_metadata(spark, catalog: str = "iceberg", output_json: Opt
     }
 
     print("\n[2] Table Snapshots, Storage & Governance Metrics:")
-    header = f"    {'Table':<28} | {'Snaps':>5} | {'Files':>5} | {'Records':>9} | {'Size(MB)':>8} | {'Batch / Model'}"
+    header = f"    {'Table':<28} | {'Snaps':>5} | {'Parts':>5} | {'Files':>5} | {'Records':>9} | {'Size(MB)':>8} | {'Batch / Model'}"
     print(header)
     print("    " + "-" * (len(header) - 4))
 
@@ -141,6 +146,8 @@ def inspect_lakehouse_metadata(spark, catalog: str = "iceberg", output_json: Opt
                 snap_df.orderBy("committed_at", ascending=False).select("snapshot_id").first()
             )
             latest_snap_id = latest_snap["snapshot_id"] if latest_snap else None
+
+            part_count = max(spark.table(f"{full_tbl}.partitions").count(), 1)
 
             files_row = spark.sql(
                 f"""
@@ -168,9 +175,11 @@ def inspect_lakehouse_metadata(spark, catalog: str = "iceberg", output_json: Opt
             last_batch = props.get("governance.last.batch.id", "-")[:8]
             dm_ver = props.get("data.model.version", "-")
 
-            small_file_warn = " [SMALL_FILES]" if (file_count >= 5 and avg_file_mb < 16.0) else ""
+            # Chỉ cảnh báo SMALL_FILES khi tồn tại phân vùng có nhiều hơn 1 file nhỏ cần gom
+            has_uncompacted_small_files = (file_count > part_count) and (avg_file_mb < 16.0)
+            small_file_warn = " [SMALL_FILES]" if has_uncompacted_small_files else ""
             print(
-                f"    {ns + '.' + tbl:<28} | {snap_count:>5} | {file_count:>5} | "
+                f"    {ns + '.' + tbl:<28} | {snap_count:>5} | {part_count:>5} | {file_count:>5} | "
                 f"{total_records:>9} | {total_mb:>8.2f} | batch={last_batch} ({dm_ver}){small_file_warn}"
             )
 
@@ -178,11 +187,12 @@ def inspect_lakehouse_metadata(spark, catalog: str = "iceberg", output_json: Opt
                 "table": f"{ns}.{tbl}",
                 "latest_snapshot_id": latest_snap_id,
                 "snapshot_count": snap_count,
+                "partition_count": part_count,
                 "file_count": file_count,
                 "total_records": total_records,
                 "total_size_mb": total_mb,
                 "avg_file_size_mb": avg_file_mb,
-                "small_file_warning": bool(small_file_warn),
+                "small_file_warning": has_uncompacted_small_files,
                 "refs": refs,
                 "governance": {
                     "layer": props.get("governance.layer"),
@@ -206,7 +216,7 @@ def inspect_lakehouse_metadata(spark, catalog: str = "iceberg", output_json: Opt
         for pr in part_rows:
             print(f"    - {pr['partition']} -> records={pr['record_count']}, files={pr['file_count']}")
 
-    print("=" * 78 + "\n")
+    print("=" * 86 + "\n")
 
     if output_json:
         out_path = Path(output_json)
@@ -228,12 +238,22 @@ def run_maintenance(
     own_spark = spark_session is None
     spark = spark_session or get_spark_session("NIDS_Lakehouse_Maintenance")
     spark.sparkContext.setLogLevel("WARN")
-    cutoff_ts = (datetime.now(timezone.utc) - timedelta(hours=older_than_hours)).strftime("%Y-%m-%d %H:%M:%S")
+
+    now_utc = datetime.now(timezone.utc)
+    snapshot_cutoff_ts = (now_utc - timedelta(hours=older_than_hours)).strftime("%Y-%m-%d %H:%M:%S")
+    effective_orphan_hours = max(older_than_hours, MIN_ORPHAN_RETENTION_HOURS)
+    orphan_cutoff_ts = (now_utc - timedelta(hours=effective_orphan_hours)).strftime("%Y-%m-%d %H:%M:%S")
 
     try:
         if inspect_only:
             inspect_lakehouse_metadata(spark, output_json=json_report)
             return
+
+        if older_than_hours < MIN_ORPHAN_RETENTION_HOURS:
+            print(
+                f"[Info] remove_orphan_files requires >= {MIN_ORPHAN_RETENTION_HOURS}h safety window; "
+                f"using {effective_orphan_hours}h for orphan cleanup and {older_than_hours}h for snapshot expiration."
+            )
 
         if tag_name:
             print(f"[Versioning] Creating baseline tag '{tag_name}'...")
@@ -253,11 +273,11 @@ def run_maintenance(
                 spark.sql(f"CALL iceberg.system.rewrite_manifests('{full_tbl}')")
                 spark.sql(
                     f"CALL iceberg.system.expire_snapshots("
-                    f"table => '{full_tbl}', older_than => TIMESTAMP '{cutoff_ts}', retain_last => {retain_snapshots})"
+                    f"table => '{full_tbl}', older_than => TIMESTAMP '{snapshot_cutoff_ts}', retain_last => {retain_snapshots})"
                 )
                 spark.sql(
                     f"CALL iceberg.system.remove_orphan_files("
-                    f"table => '{full_tbl}', older_than => TIMESTAMP '{cutoff_ts}')"
+                    f"table => '{full_tbl}', older_than => TIMESTAMP '{orphan_cutoff_ts}')"
                 )
 
         bronze_gov = BronzeGovernanceManager(spark=spark, project_root=PROJECT_ROOT)
