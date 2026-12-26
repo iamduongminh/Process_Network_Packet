@@ -32,42 +32,114 @@ module FlowStats;
 export {
     redef enum Log::ID += { LOG };
 
+    ## Cửa sổ cảnh báo nhân đôi gói dự phòng ở tầng Zeek (giây)
+    const dup_window_sec: double = 0.0001 &redef;
+
+    type PktSig: record {
+        is_orig: bool;
+        ip_id:   count;
+        ip_ttl:  count;
+        pkt_len: count;
+        l4_p:    count;
+        seq:     count;
+        ack:     count;
+        flags:   count;
+        win:     count;
+    };
+
     type Info: record {
-        ts:                 time    &log;
-        uid:                string  &log;
-        id:                 conn_id &log;
-        pkt_len_min:        count   &log &default=0;
-        pkt_len_max:        count   &log &default=0;
-        pkt_len_mean:       double  &log &default=0.0;
-        pkt_len_std:        double  &log &default=0.0;
-        iat_min:            double  &log &default=0.0;
-        iat_max:            double  &log &default=0.0;
-        iat_mean:           double  &log &default=0.0;
-        iat_std:            double  &log &default=0.0;
-        init_fwd_win_bytes: int     &log &default=-1;
-        init_bwd_win_bytes: int     &log &default=-1;
-        fwd_header_bytes:   count   &log &default=0;
-        bwd_header_bytes:   count   &log &default=0;
+        ts:                      time    &log;
+        uid:                     string  &log;
+        id:                      conn_id &log;
+        pkt_len_min:             count   &log &default=0;
+        pkt_len_max:             count   &log &default=0;
+        pkt_len_mean:            double  &log &default=0.0;
+        pkt_len_std:             double  &log &default=0.0;
+        iat_min:                 double  &log &default=0.0;
+        iat_max:                 double  &log &default=0.0;
+        iat_mean:                double  &log &default=0.0;
+        iat_std:                 double  &log &default=0.0;
+        init_fwd_win_bytes:      int     &log &default=-1;
+        init_bwd_win_bytes:      int     &log &default=-1;
+        fwd_header_bytes:        count   &log &default=0;
+        bwd_header_bytes:        count   &log &default=0;
+        # Telemetry vật lý & dấu hiệu bất thường cấp gói tin
+        fwd_ip_bytes:            count   &log &default=0;
+        bwd_ip_bytes:            count   &log &default=0;
+        fwd_payload_bytes:       count   &log &default=0;
+        bwd_payload_bytes:       count   &log &default=0;
+        first_pkt_ts:            time    &log &default=double_to_time(0.0);
+        last_pkt_ts:             time    &log &default=double_to_time(0.0);
+        obs_duration:            double  &log &default=0.0;
+        neg_iat_count:           count   &log &default=0;
+        orig_syn_count:          count   &log &default=0;
+        resp_synack_count:       count   &log &default=0;
+        orig_isn_change_count:   count   &log &default=0;
+        resp_isn_change_count:   count   &log &default=0;
+        synack_before_syn_count: count   &log &default=0;
+        max_synack_lead_us:      double  &log &default=0.0;
+        gt_1500_pkt_count:       count   &log &default=0;
+        dup_pkt_count:           count   &log &default=0;
+        dup_data_pkt_count:      count   &log &default=0;
+        orig_psh_pkts:           count   &log &default=0;
+        resp_psh_pkts:           count   &log &default=0;
+        orig_urg_pkts:           count   &log &default=0;
+        resp_urg_pkts:           count   &log &default=0;
+        null_pkt_count:          count   &log &default=0;
+        xmas_pkt_count:          count   &log &default=0;
     };
 
     type FlowTracker: record {
-        pkt_count:          count   &default=0;
-        len_min:            count   &default=4294967295;
-        len_max:            count   &default=0;
-        len_mean:           double  &default=0.0;
-        len_m2:             double  &default=0.0;
+        pkt_count:               count   &default=0;
+        len_min:                 count   &default=4294967295;
+        len_max:                 count   &default=0;
+        len_mean:                double  &default=0.0;
+        len_m2:                  double  &default=0.0;
 
-        last_ts:            time    &default=double_to_time(0.0);
-        iat_count:          count   &default=0;
-        iat_min:            double  &default=999999999.0;
-        iat_max:            double  &default=0.0;
-        iat_mean:           double  &default=0.0;
-        iat_m2:             double  &default=0.0;
+        last_ts:                 time    &default=double_to_time(0.0);
+        first_pkt_ts:            time    &default=double_to_time(0.0);
+        last_pkt_ts:             time    &default=double_to_time(0.0);
+        iat_count:               count   &default=0;
+        iat_min:                 double  &default=999999999.0;
+        iat_max:                 double  &default=0.0;
+        iat_mean:                double  &default=0.0;
+        iat_m2:                  double  &default=0.0;
+        neg_iat_count:           count   &default=0;
 
-        init_fwd_win:       int     &default=-1;
-        init_bwd_win:       int     &default=-1;
-        fwd_hdr_len:        count   &default=0;
-        bwd_hdr_len:        count   &default=0;
+        init_fwd_win:            int     &default=-1;
+        init_bwd_win:            int     &default=-1;
+        fwd_hdr_len:             count   &default=0;
+        bwd_hdr_len:             count   &default=0;
+        fwd_ip_bytes:            count   &default=0;
+        bwd_ip_bytes:            count   &default=0;
+        fwd_payload_bytes:       count   &default=0;
+        bwd_payload_bytes:       count   &default=0;
+
+        has_orig_isn:            bool    &default=F;
+        first_orig_isn:          count   &default=0;
+        has_resp_isn:            bool    &default=F;
+        first_resp_isn:          count   &default=0;
+        orig_syn_count:          count   &default=0;
+        resp_synack_count:       count   &default=0;
+        orig_isn_change_count:   count   &default=0;
+        resp_isn_change_count:   count   &default=0;
+        synack_before_syn_count: count   &default=0;
+        max_synack_lead_us:      double  &default=0.0;
+
+        gt_1500_pkt_count:       count   &default=0;
+        dup_pkt_count:           count   &default=0;
+        dup_data_pkt_count:      count   &default=0;
+        orig_psh_pkts:           count   &default=0;
+        resp_psh_pkts:           count   &default=0;
+        orig_urg_pkts:           count   &default=0;
+        resp_urg_pkts:           count   &default=0;
+        null_pkt_count:          count   &default=0;
+        xmas_pkt_count:          count   &default=0;
+
+        # Khởi tạo lười (&optional) để tránh lỗi chia sẻ mutable default giữa các flow
+        seen_orig_syn_seqs:      set[count]            &optional;
+        pending_synack_ts:       table[count] of time  &optional;
+        recent_pkts:             table[PktSig] of time &optional;
     };
 }
 
@@ -83,9 +155,18 @@ function update_tracker(tr: FlowTracker, pkt_ts: time, pkt_len: count)
     tr$len_mean += delta_len / tr$pkt_count;
     tr$len_m2 += delta_len * ((pkt_len * 1.0) - tr$len_mean);
 
-    if ( tr$pkt_count > 1 ) {
+    if ( tr$pkt_count == 1 ) {
+        tr$first_pkt_ts = pkt_ts;
+        tr$last_pkt_ts = pkt_ts;
+    } else {
+        if ( pkt_ts < tr$first_pkt_ts ) tr$first_pkt_ts = pkt_ts;
+        if ( pkt_ts > tr$last_pkt_ts ) tr$last_pkt_ts = pkt_ts;
+
         local iat = interval_to_double(pkt_ts - tr$last_ts);
-        if ( iat < 0.0 ) iat = 0.0;
+        if ( iat < 0.0 ) {
+            tr$neg_iat_count += 1;
+            iat = 0.0;
+        }
         tr$iat_count += 1;
         if ( iat < tr$iat_min ) tr$iat_min = iat;
         if ( iat > tr$iat_max ) tr$iat_max = iat;
@@ -111,36 +192,171 @@ event new_packet(c: connection, p: pkt_hdr)
         trackers[uid] = tr;
     }
 
+    local pkt_ts = network_time();
     local pkt_len: count = 0;
     local hdr_len: count = 0;
     local is_orig = F;
+    local sig_ip_id: count = 0;
+    local sig_ip_ttl: count = 0;
+    local sig_l4_p: count = 0;
+    local sig_seq: count = 0;
+    local sig_ack: count = 0;
+    local sig_flags: count = 0;
+    local sig_win: count = 0;
 
     if ( p?$ip ) {
         pkt_len = p$ip$len;
         hdr_len = p$ip$hl;
         is_orig = (p$ip$src == c$id$orig_h);
+        sig_ip_id = p$ip$id;
+        sig_ip_ttl = p$ip$ttl;
+        sig_l4_p = p$ip$p;
     } else {
         pkt_len = p$ip6$len + 40;
         hdr_len = 40;
         is_orig = (p$ip6$src == c$id$orig_h);
+        sig_ip_id = p$ip6$flow;
+        sig_ip_ttl = p$ip6$hlim;
+        sig_l4_p = p$ip6$nxt;
     }
+
+    if ( pkt_len > 1500 )
+        tr$gt_1500_pkt_count += 1;
 
     if ( p?$tcp ) {
         hdr_len += p$tcp$hl;
+        sig_seq = p$tcp$seq;
+        sig_ack = p$tcp$ack;
+        sig_flags = p$tcp$flags;
+        sig_win = p$tcp$win;
+
         if ( is_orig && tr$init_fwd_win == -1 )
             tr$init_fwd_win = p$tcp$win;
         else if ( ! is_orig && tr$init_bwd_win == -1 )
             tr$init_bwd_win = p$tcp$win;
+
+        local is_fin = (sig_flags & 0x01) != 0;
+        local is_syn = (sig_flags & 0x02) != 0;
+        local is_rst = (sig_flags & 0x04) != 0;
+        local is_psh = (sig_flags & 0x08) != 0;
+        local is_ack = (sig_flags & 0x10) != 0;
+        local is_urg = (sig_flags & 0x20) != 0;
+        local tcp_6flags = sig_flags & 0x3f;
+
+        if ( is_psh ) {
+            if ( is_orig ) tr$orig_psh_pkts += 1;
+            else tr$resp_psh_pkts += 1;
+        }
+        if ( is_urg ) {
+            if ( is_orig ) tr$orig_urg_pkts += 1;
+            else tr$resp_urg_pkts += 1;
+        }
+        if ( tcp_6flags == 0 )
+            tr$null_pkt_count += 1;
+        else if ( (tcp_6flags & 0x29) == 0x29 && ! is_syn && ! is_rst )
+            tr$xmas_pkt_count += 1;
+
+        local is_pure_syn = is_syn && ! is_ack && ! is_rst && ! is_fin;
+        local is_synack = is_syn && is_ack && ! is_rst && ! is_fin;
+
+        if ( is_orig && is_pure_syn ) {
+            tr$orig_syn_count += 1;
+            if ( ! tr$has_orig_isn ) {
+                tr$has_orig_isn = T;
+                tr$first_orig_isn = sig_seq;
+            } else if ( sig_seq != tr$first_orig_isn ) {
+                tr$orig_isn_change_count += 1;
+            }
+
+            local expected_ack = (sig_seq + 1) % 4294967296;
+            if ( tr?$pending_synack_ts && expected_ack in tr$pending_synack_ts ) {
+                tr$synack_before_syn_count += 1;
+                local lead_us = interval_to_double(pkt_ts - tr$pending_synack_ts[expected_ack]) * 1000000.0;
+                if ( lead_us > tr$max_synack_lead_us )
+                    tr$max_synack_lead_us = lead_us;
+                delete tr$pending_synack_ts[expected_ack];
+            }
+            if ( ! tr?$seen_orig_syn_seqs )
+                tr$seen_orig_syn_seqs = set();
+            if ( |tr$seen_orig_syn_seqs| < 32 )
+                add tr$seen_orig_syn_seqs[sig_seq];
+        } else if ( ! is_orig && is_synack ) {
+            tr$resp_synack_count += 1;
+            if ( ! tr$has_resp_isn ) {
+                tr$has_resp_isn = T;
+                tr$first_resp_isn = sig_seq;
+            } else if ( sig_seq != tr$first_resp_isn ) {
+                tr$resp_isn_change_count += 1;
+            }
+
+            # Loại trừ trường hợp SYN hợp lệ được retransmit sau SYN-ACK
+            local expected_syn_seq = (sig_ack + 4294967295) % 4294967296;
+            if ( ! (tr?$seen_orig_syn_seqs && expected_syn_seq in tr$seen_orig_syn_seqs) ) {
+                if ( ! tr?$pending_synack_ts )
+                    tr$pending_synack_ts = table();
+                if ( |tr$pending_synack_ts| < 32 && sig_ack !in tr$pending_synack_ts )
+                    tr$pending_synack_ts[sig_ack] = pkt_ts;
+            }
+        }
     } else if ( p?$udp ) {
         hdr_len += 8;
     }
 
-    if ( is_orig )
-        tr$fwd_hdr_len += hdr_len;
-    else
-        tr$bwd_hdr_len += hdr_len;
+    # Tránh tràn số âm kiểu count nếu gặp gói tin cắt cụt
+    local payload_len: count = 0;
+    if ( pkt_len > hdr_len )
+        payload_len = pkt_len - hdr_len;
 
-    update_tracker(tr, network_time(), pkt_len);
+    if ( is_orig ) {
+        tr$fwd_hdr_len += hdr_len;
+        tr$fwd_ip_bytes += pkt_len;
+        tr$fwd_payload_bytes += payload_len;
+    } else {
+        tr$bwd_hdr_len += hdr_len;
+        tr$bwd_ip_bytes += pkt_len;
+        tr$bwd_payload_bytes += payload_len;
+    }
+
+    # Cảnh báo dự phòng nhân đôi gói cục bộ trong cửa sổ <= dup_window_sec
+    local sig = PktSig(
+        $is_orig = is_orig,
+        $ip_id   = sig_ip_id,
+        $ip_ttl  = sig_ip_ttl,
+        $pkt_len = pkt_len,
+        $l4_p    = sig_l4_p,
+        $seq     = sig_seq,
+        $ack     = sig_ack,
+        $flags   = sig_flags,
+        $win     = sig_win
+    );
+    if ( ! tr?$recent_pkts )
+        tr$recent_pkts = table();
+    if ( sig in tr$recent_pkts ) {
+        local dt_dup = interval_to_double(pkt_ts - tr$recent_pkts[sig]);
+        if ( dt_dup < 0.0 ) dt_dup = -dt_dup;
+        if ( dt_dup <= dup_window_sec ) {
+            tr$dup_pkt_count += 1;
+            if ( payload_len > 0 )
+                tr$dup_data_pkt_count += 1;
+        }
+    }
+    if ( |tr$recent_pkts| >= 16 ) {
+        local stale_sigs: vector of PktSig = vector();
+        local prune_horizon = dup_window_sec * 5.0;
+        for ( s in tr$recent_pkts ) {
+            local age = interval_to_double(pkt_ts - tr$recent_pkts[s]);
+            if ( age < 0.0 ) age = -age;
+            if ( age > prune_horizon )
+                stale_sigs += s;
+        }
+        for ( idx in stale_sigs )
+            delete tr$recent_pkts[stale_sigs[idx]];
+        if ( |tr$recent_pkts| >= 32 )
+            tr$recent_pkts = table();
+    }
+    tr$recent_pkts[sig] = pkt_ts;
+
+    update_tracker(tr, pkt_ts, pkt_len);
 }
 
 event connection_state_remove(c: connection)
@@ -157,23 +373,48 @@ event connection_state_remove(c: connection)
 
     local len_std = (tr$pkt_count > 1) ? sqrt(tr$len_m2 / (tr$pkt_count - 1)) : 0.0;
     local iat_std = (tr$iat_count > 1) ? sqrt(tr$iat_m2 / (tr$iat_count - 1)) : 0.0;
+    local obs_dur = interval_to_double(tr$last_pkt_ts - tr$first_pkt_ts);
+    if ( obs_dur < 0.0 ) obs_dur = 0.0;
 
     local rec: Info = [
-        $ts                 = c$start_time,
-        $uid                = uid,
-        $id                 = c$id,
-        $pkt_len_min        = tr$len_min,
-        $pkt_len_max        = tr$len_max,
-        $pkt_len_mean       = tr$len_mean,
-        $pkt_len_std        = len_std,
-        $iat_min            = (tr$iat_count > 0 ? tr$iat_min : 0.0),
-        $iat_max            = tr$iat_max,
-        $iat_mean           = tr$iat_mean,
-        $iat_std            = iat_std,
-        $init_fwd_win_bytes = tr$init_fwd_win,
-        $init_bwd_win_bytes = tr$init_bwd_win,
-        $fwd_header_bytes   = tr$fwd_hdr_len,
-        $bwd_header_bytes   = tr$bwd_hdr_len
+        $ts                      = c$start_time,
+        $uid                     = uid,
+        $id                      = c$id,
+        $pkt_len_min             = tr$len_min,
+        $pkt_len_max             = tr$len_max,
+        $pkt_len_mean            = tr$len_mean,
+        $pkt_len_std             = len_std,
+        $iat_min                 = (tr$iat_count > 0 ? tr$iat_min : 0.0),
+        $iat_max                 = tr$iat_max,
+        $iat_mean                = tr$iat_mean,
+        $iat_std                 = iat_std,
+        $init_fwd_win_bytes      = tr$init_fwd_win,
+        $init_bwd_win_bytes      = tr$init_bwd_win,
+        $fwd_header_bytes        = tr$fwd_hdr_len,
+        $bwd_header_bytes        = tr$bwd_hdr_len,
+        $fwd_ip_bytes            = tr$fwd_ip_bytes,
+        $bwd_ip_bytes            = tr$bwd_ip_bytes,
+        $fwd_payload_bytes       = tr$fwd_payload_bytes,
+        $bwd_payload_bytes       = tr$bwd_payload_bytes,
+        $first_pkt_ts            = tr$first_pkt_ts,
+        $last_pkt_ts             = tr$last_pkt_ts,
+        $obs_duration            = obs_dur,
+        $neg_iat_count           = tr$neg_iat_count,
+        $orig_syn_count          = tr$orig_syn_count,
+        $resp_synack_count       = tr$resp_synack_count,
+        $orig_isn_change_count   = tr$orig_isn_change_count,
+        $resp_isn_change_count   = tr$resp_isn_change_count,
+        $synack_before_syn_count = tr$synack_before_syn_count,
+        $max_synack_lead_us      = tr$max_synack_lead_us,
+        $gt_1500_pkt_count       = tr$gt_1500_pkt_count,
+        $dup_pkt_count           = tr$dup_pkt_count,
+        $dup_data_pkt_count      = tr$dup_data_pkt_count,
+        $orig_psh_pkts           = tr$orig_psh_pkts,
+        $resp_psh_pkts           = tr$resp_psh_pkts,
+        $orig_urg_pkts           = tr$orig_urg_pkts,
+        $resp_urg_pkts           = tr$resp_urg_pkts,
+        $null_pkt_count          = tr$null_pkt_count,
+        $xmas_pkt_count          = tr$xmas_pkt_count
     ];
 
     Log::write(LOG, rec);
@@ -256,6 +497,7 @@ event zeek_init() &priority=-5
         $path = "conn",
         $include = set("ts", "uid", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p",
                        "proto", "service", "duration", "orig_bytes", "resp_bytes",
+                       "orig_ip_bytes", "resp_ip_bytes",
                        "orig_pkts", "resp_pkts", "history", "conn_state", "missed_bytes")
     ];
     Log::remove_filter(Conn::LOG, "default");
