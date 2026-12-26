@@ -11,6 +11,8 @@ from configs.pipeline_config import (
     SILVER_DIR,
     GOLD_FEATURE_STORE_DIR,
     GOLD_DATA_MODEL_DIR,
+    DATA_MODEL_VERSION_DEFAULT,
+    DEFAULT_DEDUP_WINDOW_US,
     get_zeek_schemas,
 )
 from src.utils.spark_session import get_spark_session
@@ -28,6 +30,12 @@ from src.utils.bronze_governance import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _str_to_bool(val: str | None, default: bool = False) -> bool:
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 def read_bronze_log(spark, log_path: str, schema):
     if os.path.exists(log_path) and os.path.getsize(log_path) > 0:
         df = spark.read.schema(schema).json(log_path)
@@ -36,8 +44,36 @@ def read_bronze_log(spark, log_path: str, schema):
     return df.withColumn("event_time", F.to_timestamp(F.col("ts")))
 
 
+def compute_dq_anomaly_summary(df_silver) -> dict:
+    """Tổng hợp số lượng luồng và dấu hiệu bất thường trong đúng 1 lần quét cache Silver."""
+    row = df_silver.agg(
+        F.count("*").alias("total_flows"),
+        F.coalesce(F.sum("total_ip_bytes"), F.lit(0)).alias("total_ip_bytes"),
+        F.coalesce(F.sum("zeek_total_bytes"), F.lit(0)).alias("zeek_total_bytes"),
+        F.coalesce(F.sum("total_payload_bytes"), F.lit(0)).alias("total_payload_bytes"),
+        F.coalesce(F.sum("is_conn_failed"), F.lit(0)).alias("conn_failed_flows"),
+        F.coalesce(F.sum("is_seq_inflated"), F.lit(0)).alias("seq_inflated_flows"),
+        F.coalesce(F.sum("is_isn_reset_anomaly"), F.lit(0)).alias("isn_reset_flows"),
+        F.coalesce(F.sum("is_synack_reorder_anomaly"), F.lit(0)).alias("synack_reorder_flows"),
+        F.coalesce(F.sum("is_neg_iat_anomaly"), F.lit(0)).alias("neg_iat_flows"),
+        F.coalesce(F.sum("is_dup_pkt_anomaly"), F.lit(0)).alias("dup_pkt_flows"),
+        F.coalesce(F.sum("dup_pkt_count"), F.lit(0)).alias("dup_pkt_total"),
+        F.coalesce(F.sum("dup_data_pkt_count"), F.lit(0)).alias("dup_data_pkt_total"),
+        F.coalesce(F.sum("is_mtu_exceeded"), F.lit(0)).alias("mtu_exceeded_flows"),
+        F.coalesce(F.sum("gt_1500_pkt_count"), F.lit(0)).alias("gt_1500_pkt_total"),
+        F.coalesce(F.sum("is_duration_truncated"), F.lit(0)).alias("duration_truncated_flows"),
+        F.coalesce(F.sum("is_start_time_shifted"), F.lit(0)).alias("start_time_shifted_flows"),
+        F.coalesce(F.sum("is_null_or_xmas_scan"), F.lit(0)).alias("null_or_xmas_scan_flows"),
+        F.coalesce(F.sum("is_dq_anomaly"), F.lit(0)).alias("dq_anomaly_flows"),
+    ).collect()[0]
+    return {k: int(row[k]) for k in row.asDict().keys()}
+
+
 def main():
     start_time = time.time()
+    # Đảm bảo đồng bộ dm_v2.0 giữa MedallionStorageManager và BronzeGovernanceManager
+    os.environ.setdefault("DATA_MODEL_VERSION", DATA_MODEL_VERSION_DEFAULT)
+
     parser = argparse.ArgumentParser(description="NIDS PCAP-Only Medallion Batch Pipeline")
     parser.add_argument(
         "--pcap", "--input",
@@ -58,6 +94,18 @@ def main():
         action="store_true",
         help="Tắt 7 luồng giám sát Windows/AD (dùng cho PCAP máy cá nhân; mặc định bật đủ 16 luồng cho dataset)",
     )
+    parser.add_argument(
+        "--dedup-window-us",
+        type=int,
+        default=int(os.getenv("PCAP_DEDUP_WINDOW_US", str(DEFAULT_DEDUP_WINDOW_US))),
+        help="Cửa sổ khử trùng khung tin PCAP theo micro-giây (0 = tắt; khuyến nghị 100 khi cần khử trùng)",
+    )
+    parser.add_argument(
+        "--dedup-audit-only",
+        action="store_true",
+        default=_str_to_bool(os.getenv("PCAP_DEDUP_AUDIT_ONLY"), default=False),
+        help="Chỉ đếm và ghi dedup_stats.json, không loại bỏ gói khỏi file đưa vào Zeek",
+    )
     parser.add_argument("--no-local", action="store_true", help="Tắt lưu trữ dữ liệu ra ổ đĩa local")
     parser.add_argument("--no-lakehouse", action="store_true", help="Tắt đẩy dữ liệu lên Iceberg/MinIO")
     parser.add_argument("--inspect-metadata", action="store_true", help="In báo cáo Iceberg metadata sau khi nạp xong")
@@ -71,6 +119,8 @@ def main():
     pipeline_version = get_pipeline_version(PROJECT_ROOT)
     batch_id = str(uuid.uuid4())
     enable_enterprise_logs = not args.no_enterprise
+    zeek_filter_sha256 = compute_sha256(ZEEK_FILTER_PATH) if os.path.exists(ZEEK_FILTER_PATH) else "none"
+    effective_dedup_window_us = 0 if args.dedup_audit_only else max(int(args.dedup_window_us), 0)
 
     spark = get_spark_session(f"NIDS_Batch_{pcap_stem}")
     spark.sparkContext.setLogLevel("WARN")
@@ -91,11 +141,15 @@ def main():
         bronze_gov = None
         pcap_sha256 = compute_sha256(args.pcap_path)
 
-        # 2. CHỐNG NẠP TRÙNG DỮ LIỆU
+        # 2. CHỐNG NẠP TRÙNG DỮ LIỆU (kèm kiểm tra zeek_filter_sha256 và dedup_window_us)
         if storage.enable_lakehouse:
             bronze_gov = BronzeGovernanceManager(spark=spark, project_root=PROJECT_ROOT)
             if not args.force and args.mode == "append":
-                dup = bronze_gov.check_duplicate(pcap_sha256)
+                dup = bronze_gov.check_duplicate(
+                    pcap_sha256,
+                    zeek_filter_sha256=zeek_filter_sha256,
+                    dedup_window_us=effective_dedup_window_us,
+                )
                 if dup:
                     print(
                         f"[SKIP DUPLICATE] PCAP '{os.path.basename(args.pcap_path)}' (SHA256: {pcap_sha256[:12]}...) "
@@ -104,16 +158,19 @@ def main():
                     )
                     return
 
-        # 3. TẦNG BRONZE: Bóc tách Zeek & lưu trữ Append-Only lên MinIO
+        # 3. TẦNG BRONZE: Khử trùng tùy chọn, bóc tách Zeek & lưu trữ Append-Only lên MinIO
         print(
             f"[Bronze - Zeek] Extracting packets from {os.path.basename(args.pcap_path)} "
-            f"({schema_profile}, enterprise_logs={enable_enterprise_logs})..."
+            f"({schema_profile}, enterprise_logs={enable_enterprise_logs}, "
+            f"dedup_window_us={args.dedup_window_us}, audit_only={args.dedup_audit_only})..."
         )
-        extract_pcap_to_bronze(
+        dedup_stats = extract_pcap_to_bronze(
             args.pcap_path,
             bronze_path,
             ZEEK_FILTER_PATH,
             enable_enterprise_logs=enable_enterprise_logs,
+            dedup_window_us=args.dedup_window_us,
+            dedup_audit_only=args.dedup_audit_only,
         )
 
         if storage.enable_lakehouse and bronze_gov is not None:
@@ -125,10 +182,12 @@ def main():
                 pcap_sha256=pcap_sha256,
                 schema_profile=schema_profile,
                 batch_id=batch_id,
+                dedup_window_us=effective_dedup_window_us,
+                dedup_stats=dedup_stats,
             )
             storage.batch_id = batch_id
 
-        # 4. TẦNG SILVER: Hợp nhất 16 luồng log Zeek + gắn metadata truy vết
+        # 4. TẦNG SILVER: Hợp nhất 16 luồng log Zeek + đối chiếu DQ + gắn metadata truy vết
         schemas = get_zeek_schemas()
         print(f"[Silver - Zeek] Merging {len(schemas)} Zeek log streams...")
         logs = {
@@ -146,7 +205,29 @@ def main():
             .cache()
         )
 
-        silver_count = df_silver.count()
+        dq_summary = compute_dq_anomaly_summary(df_silver)
+        silver_count = dq_summary["total_flows"]
+        print(
+            f"  [DQ Audit] flows={silver_count:,} | "
+            f"total_ip_bytes={dq_summary['total_ip_bytes']:,} | "
+            f"zeek_total_bytes={dq_summary['zeek_total_bytes']:,} | "
+            f"total_payload_bytes={dq_summary['total_payload_bytes']:,}"
+        )
+        print(
+            f"  [DQ Audit] dq_anomaly_flows={dq_summary['dq_anomaly_flows']:,} "
+            f"(seq_inflated={dq_summary['seq_inflated_flows']:,}, "
+            f"isn_reset={dq_summary['isn_reset_flows']:,}, "
+            f"synack_reorder={dq_summary['synack_reorder_flows']:,}, "
+            f"neg_iat={dq_summary['neg_iat_flows']:,}, "
+            f"dup_flows={dq_summary['dup_pkt_flows']:,} [{dq_summary['dup_pkt_total']:,} pkts, "
+            f"{dq_summary['dup_data_pkt_total']:,} data], "
+            f"mtu_gt_1500={dq_summary['mtu_exceeded_flows']:,} [{dq_summary['gt_1500_pkt_total']:,} pkts], "
+            f"dur_trunc={dq_summary['duration_truncated_flows']:,}, "
+            f"ts_shift={dq_summary['start_time_shifted_flows']:,}) | "
+            f"null_xmas_scan={dq_summary['null_or_xmas_scan_flows']:,} | "
+            f"conn_failed={dq_summary['conn_failed_flows']:,}"
+        )
+
         storage.save_silver(df_silver, SILVER_DIR)
 
         # 5. TẦNG GOLD - NHÁNH 1: FEATURE STORE (Flow-level + Window-level)
@@ -187,6 +268,7 @@ def main():
                 gold_fact_counts=fact_counts,
                 gold_dim_counts=dim_counts,
                 duration_seconds=time.time() - start_time,
+                dq_anomaly_summary=dq_summary,
             )
 
         print(f"[SUCCESS] Completed PCAP pipeline for {pcap_stem}: {silver_count} flows.")

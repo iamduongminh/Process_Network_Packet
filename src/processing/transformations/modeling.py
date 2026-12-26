@@ -4,6 +4,7 @@ from pyspark.sql import DataFrame
 PRIVATE_IP_REGEX = r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)"
 LOOPBACK_IP_REGEX = r"^(127\.|::1$)"
 MULTICAST_IP_REGEX = r"^(22[4-9]\.|23[0-9]\.|255\.255\.255\.255|ff[0-9a-fA-F]{2}:)"
+LOCAL_LINK_UNSPEC_REGEX = r"^(fe80:|169\.254\.|0\.0\.0\.0$|::$)"
 
 FACT_FLOWS_COLUMNS = [
     # 1. Primary Key & Foreign Keys (7 cột)
@@ -19,17 +20,50 @@ FACT_FLOWS_COLUMNS = [
     "conn_state",
     "flow_size_category",
     "traffic_direction",
-    # 3. L4 Network Measures (9 cột)
+    # 3. L3/L4 Network Measures (21 cột — IP bytes = KPI chính; zeek_total_bytes = đối chiếu seq)
     "duration",
+    "obs_duration",
+    "orig_ip_bytes",
+    "resp_ip_bytes",
+    "total_ip_bytes",
+    "total_payload_bytes",
     "orig_bytes",
     "resp_bytes",
-    "total_bytes",
+    "zeek_total_bytes",
+    "zeek_vs_payload_gap",
     "missed_bytes",
     "orig_pkts",
     "resp_pkts",
     "total_pkts",
     "is_conn_failed",
-    # 4. Core L7 Application Measures (20 cột)
+    "orig_psh_pkts",
+    "resp_psh_pkts",
+    "orig_urg_pkts",
+    "resp_urg_pkts",
+    "null_pkt_count",
+    "xmas_pkt_count",
+    # 4. Data Quality & Capture Anomaly Telemetry (20 cột)
+    "orig_syn_count",
+    "resp_synack_count",
+    "orig_isn_change_count",
+    "resp_isn_change_count",
+    "synack_before_syn_count",
+    "max_synack_lead_us",
+    "neg_iat_count",
+    "gt_1500_pkt_count",
+    "dup_pkt_count",
+    "dup_data_pkt_count",
+    "is_seq_inflated",
+    "is_isn_reset_anomaly",
+    "is_synack_reorder_anomaly",
+    "is_neg_iat_anomaly",
+    "is_dup_pkt_anomaly",
+    "is_mtu_exceeded",
+    "is_duration_truncated",
+    "is_start_time_shifted",
+    "is_null_or_xmas_scan",
+    "is_dq_anomaly",
+    # 5. Core L7 Application Measures (20 cột)
     "dns_query_count",
     "is_dns_error",
     "dns_max_query_len",
@@ -50,7 +84,7 @@ FACT_FLOWS_COLUMNS = [
     "ssh_session_count",
     "ssh_auth_attempts",
     "is_ssh_auth_failed",
-    # 5. Enterprise L7 Application Measures (14 cột)
+    # 6. Enterprise L7 Application Measures (14 cột)
     "smb_file_ops_count",
     "smb_total_file_bytes",
     "smb_has_modify_op",
@@ -65,11 +99,12 @@ FACT_FLOWS_COLUMNS = [
     "is_ldap_error",
     "ldap_search_count",
     "ldap_total_results",
-    # 6. Governance & Lineage (4 cột - capture_source được bổ sung ở batch_pipeline.py)
+    # 7. Governance & Lineage (5 cột)
     "source_tool",
     "schema_profile",
     "batch_id",
     "pipeline_version",
+    "capture_source",
 ]
 
 
@@ -112,7 +147,7 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
             F.when(F.col("ip_address") == "UNKNOWN", "Unknown")
             .when(F.col("ip_address").rlike(LOOPBACK_IP_REGEX), "Loopback")
             .when(F.col("ip_address").rlike(MULTICAST_IP_REGEX), "Multicast / Broadcast")
-            .when(F.col("ip_address").rlike(PRIVATE_IP_REGEX) | F.col("ip_address").startswith("fe80:"), "Internal Private")
+            .when(F.col("ip_address").rlike(PRIVATE_IP_REGEX) | F.col("ip_address").rlike(LOCAL_LINK_UNSPEC_REGEX), "Internal Private")
             .otherwise("External Public"),
         )
         .withColumn(
@@ -143,12 +178,13 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
         .withColumn(
             "common_service",
             F.when(F.col("port") < 0, "Unknown")
+            .when(F.col("proto").isin("icmp", "icmpv6"), "ICMP Control Message")
             .when(F.col("port") == 21, "FTP")
             .when(F.col("port") == 22, "SSH")
             .when(F.col("port") == 53, "DNS")
             .when((F.col("port") == 80) & (F.col("proto") == "tcp"), "HTTP")
             .when(F.col("port") == 88, "Kerberos")
-            .when(F.col("port") == 135, "DCE/RPC Endpoint Mapper")
+            .when((F.col("port") == 135) & (F.col("proto").isin("tcp", "udp")), "DCE/RPC Endpoint Mapper")
             .when(F.col("port").isin(389, 636), "LDAP / LDAPS")
             .when((F.col("port") == 443) & (F.col("proto") == "tcp"), "HTTPS")
             .when((F.col("port") == 443) & (F.col("proto") == "udp"), "QUIC (HTTP/3)")
@@ -201,16 +237,17 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
 
 def build_fact_flows(df_silver: DataFrame) -> DataFrame:
     """
-    Xây dựng bảng Fact trung tâm duy nhất (gold.fact_flows) đã tối giản thuộc tính,
-    chỉ giữ PK, 6 FK nối 4 bảng Dim, Degenerate Dimensions, Measures và Lineage.
+    Xây dựng bảng Fact trung tâm duy nhất (gold.fact_flows) dùng total_ip_bytes làm KPI lưu lượng chính,
+    giữ nguyên 1 trường is_conn_failed, đổi total_bytes cũ thành zeek_total_bytes để đối chiếu sai lệch seq.
     """
     orig_ip_clean = F.coalesce(F.col("orig_h"), F.lit("UNKNOWN"))
     resp_ip_clean = F.coalesce(F.col("resp_h"), F.lit("UNKNOWN"))
     orig_p_clean = F.coalesce(F.col("orig_p"), F.lit(-1))
     resp_p_clean = F.coalesce(F.col("resp_p"), F.lit(-1))
 
-    orig_is_local = orig_ip_clean.rlike(PRIVATE_IP_REGEX) | orig_ip_clean.startswith("fe80:")
-    resp_is_local = resp_ip_clean.rlike(PRIVATE_IP_REGEX) | resp_ip_clean.startswith("fe80:")
+    local_scope_regex = f"({PRIVATE_IP_REGEX}|{LOOPBACK_IP_REGEX}|{MULTICAST_IP_REGEX}|{LOCAL_LINK_UNSPEC_REGEX})"
+    orig_is_local = orig_ip_clean.rlike(local_scope_regex)
+    resp_is_local = resp_ip_clean.rlike(local_scope_regex)
 
     df_fact = (
         df_silver
@@ -220,8 +257,9 @@ def build_fact_flows(df_silver: DataFrame) -> DataFrame:
         .withColumn("orig_port_proto_key", F.concat_ws("_", orig_p_clean, F.col("proto")))
         .withColumn("resp_port_proto_key", F.concat_ws("_", resp_p_clean, F.col("proto")))
         .withColumn("protocol_key", F.concat_ws("_", F.col("proto"), F.col("service")))
-        .withColumn("total_bytes", F.col("orig_bytes") + F.col("resp_bytes"))
-        .withColumn("total_pkts", F.col("orig_pkts") + F.col("resp_pkts"))
+        .withColumn("total_ip_bytes", F.coalesce(F.col("orig_ip_bytes"), F.lit(0)) + F.coalesce(F.col("resp_ip_bytes"), F.lit(0)))
+        .withColumn("zeek_total_bytes", F.coalesce(F.col("orig_bytes"), F.lit(0)) + F.coalesce(F.col("resp_bytes"), F.lit(0)))
+        .withColumn("total_pkts", F.coalesce(F.col("orig_pkts"), F.lit(0)) + F.coalesce(F.col("resp_pkts"), F.lit(0)))
         .withColumn(
             "flow_size_category",
             F.when(F.col("pkt_len_mean") < 128, "Small (<128B)")
