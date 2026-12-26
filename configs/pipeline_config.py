@@ -19,6 +19,14 @@ SILVER_DIR = os.path.join(BASE_DIR, "data", "lakehouse", "silver")
 GOLD_FEATURE_STORE_DIR = os.path.join(BASE_DIR, "data", "lakehouse", "gold", "feature_store")
 GOLD_DATA_MODEL_DIR = os.path.join(BASE_DIR, "data", "lakehouse", "gold", "data_model")
 
+# Phiên bản mô hình dữ liệu và ngưỡng phát hiện bất thường tập trung
+DATA_MODEL_VERSION_DEFAULT = "dm_v2.0"
+MTU_THRESHOLD_BYTES = 1500
+DEFAULT_DEDUP_WINDOW_US = 0
+DURATION_TRUNC_RATIO_THRESHOLD = 0.1
+DURATION_TRUNC_DIFF_SEC_THRESHOLD = 0.1
+START_TIME_SHIFT_SEC_THRESHOLD = 0.1
+
 # Phân nhóm 16 luồng Zeek chuẩn của hệ thống NIDS
 CORE_ZEEK_STREAMS = (
     "conn",
@@ -64,6 +72,8 @@ def get_zeek_schemas() -> dict[str, StructType]:
             StructField("duration", DoubleType(), True),
             StructField("orig_bytes", LongType(), True),
             StructField("resp_bytes", LongType(), True),
+            StructField("orig_ip_bytes", LongType(), True),
+            StructField("resp_ip_bytes", LongType(), True),
             StructField("orig_pkts", LongType(), True),
             StructField("resp_pkts", LongType(), True),
             StructField("history", StringType(), True),
@@ -86,6 +96,30 @@ def get_zeek_schemas() -> dict[str, StructType]:
             StructField("init_bwd_win_bytes", IntegerType(), True),
             StructField("fwd_header_bytes", LongType(), True),
             StructField("bwd_header_bytes", LongType(), True),
+            # Telemetry vật lý & dấu hiệu bất thường cấp gói tin
+            StructField("fwd_ip_bytes", LongType(), True),
+            StructField("bwd_ip_bytes", LongType(), True),
+            StructField("fwd_payload_bytes", LongType(), True),
+            StructField("bwd_payload_bytes", LongType(), True),
+            StructField("first_pkt_ts", DoubleType(), True),
+            StructField("last_pkt_ts", DoubleType(), True),
+            StructField("obs_duration", DoubleType(), True),
+            StructField("neg_iat_count", LongType(), True),
+            StructField("orig_syn_count", LongType(), True),
+            StructField("resp_synack_count", LongType(), True),
+            StructField("orig_isn_change_count", LongType(), True),
+            StructField("resp_isn_change_count", LongType(), True),
+            StructField("synack_before_syn_count", LongType(), True),
+            StructField("max_synack_lead_us", DoubleType(), True),
+            StructField("gt_1500_pkt_count", LongType(), True),
+            StructField("dup_pkt_count", LongType(), True),
+            StructField("dup_data_pkt_count", LongType(), True),
+            StructField("orig_psh_pkts", LongType(), True),
+            StructField("resp_psh_pkts", LongType(), True),
+            StructField("orig_urg_pkts", LongType(), True),
+            StructField("resp_urg_pkts", LongType(), True),
+            StructField("null_pkt_count", LongType(), True),
+            StructField("xmas_pkt_count", LongType(), True),
         ]),
         "dns": StructType([
             StructField("ts", DoubleType(), True),

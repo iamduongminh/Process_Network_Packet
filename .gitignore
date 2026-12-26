@@ -22,3 +22,6 @@ models/*
 .DS_Store
 deploy/data/
 deploy/.env
+
+# LaTeX build
+docs/report/*
