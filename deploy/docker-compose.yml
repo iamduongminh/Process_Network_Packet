@@ -83,7 +83,7 @@ services:
     networks:
       - nids_net
 
-  # 4. Trino Distributed SQL Query Engine
+# 4. Trino Distributed SQL Query Engine
   trino:
     image: ${TRINO_IMAGE}
     container_name: nids-trino
@@ -95,16 +95,22 @@ services:
     ports:
       - "8383:8080"   # Trino Web UI & JDBC/SQLAlchemy endpoint
     volumes:
-      - ./trino/etc:/usr/lib/trino/etc:ro
+      - ./trino/etc/config.properties:/etc/trino/config.properties:ro
+      - ./trino/etc/jvm.config:/etc/trino/jvm.config:ro
+      - ./trino/etc/node.properties:/etc/trino/node.properties:ro
+      - ./trino/etc/resource-groups.properties:/etc/trino/resource-groups.properties:ro
+      - ./trino/etc/resource-groups.json:/etc/trino/resource-groups.json:ro
       - ./trino/catalog:/etc/trino/catalog:ro
-    mem_limit: 2560m
-    cpus: "2.0"
+    mem_limit: 3840m
+    cpus: "4.0"
+    # Khi Spark (1024) và Trino (512) chạy đè lên nhau, Trino tự động nhường ưu tiên 1:2 cho Spark
+    cpu_shares: 512
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false' || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 15s
+      start_period: 35s
     restart: unless-stopped
     networks:
       - nids_net

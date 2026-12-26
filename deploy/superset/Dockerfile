@@ -3,4 +3,8 @@ FROM ${SUPERSET_BASE_IMAGE}
 
 USER root
 RUN uv pip install --python /app/.venv/bin/python --no-cache trino==0.330.0
+
+COPY --chown=superset:superset superset_config.py /app/pythonpath/superset_config.py
+ENV SUPERSET_CONFIG_PATH=/app/pythonpath/superset_config.py
+
 USER superset
