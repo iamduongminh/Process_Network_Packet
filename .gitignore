@@ -1,5 +1,6 @@
 # Môi trường ảo & Python cache
 .venv/
+.venv_dagster/
 venv/
 __pycache__/
 *.py[cod]
