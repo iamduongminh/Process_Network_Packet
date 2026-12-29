@@ -36,4 +36,4 @@ FROM iceberg.gold.fact_flows f
     LEFT JOIN iceberg.gold.dim_protocol pr ON f.protocol_key = pr.protocol_key
 GROUP BY 1,
     2,
-    3;
+    3
