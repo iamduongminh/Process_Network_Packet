@@ -99,12 +99,13 @@ FACT_FLOWS_COLUMNS = [
     "is_ldap_error",
     "ldap_search_count",
     "ldap_total_results",
-    # 7. Governance & Lineage (5 cột)
+    # 7. Governance & Lineage (6 cột)
     "source_tool",
     "schema_profile",
     "batch_id",
     "pipeline_version",
     "capture_source",
+    "capture_day",
 ]
 
 
@@ -272,6 +273,10 @@ def build_fact_flows(df_silver: DataFrame) -> DataFrame:
             .when(orig_is_local & (~resp_is_local), "outbound")
             .when((~orig_is_local) & resp_is_local, "inbound")
             .otherwise("external"),
+        )
+        .withColumn(
+            "capture_day",
+            F.regexp_replace(F.col("capture_source"), r"-WorkingHours$", ""),
         )
     )
 

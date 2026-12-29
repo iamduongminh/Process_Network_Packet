@@ -6,10 +6,11 @@ PCAP_DIR="${PROJECT_ROOT}/data/raw/CIC-IDS-2017/pcap"
 SMOKE_PCAP_DIR="${SMOKE_PCAP_DIR:-${HOME}/pcap_debug}"
 ZEEK_SCRIPT="${PROJECT_ROOT}/src/ingestion/zeek/zeek_filter.zeek"
 PYTHON_BIN="${PROJECT_ROOT}/.venv/bin/python"
+LOG_DIR="${PROJECT_ROOT}/logs"
 
 # Đồng bộ phiên bản mô hình (bronze_governance + storage_manager) & cửa sổ khử trùng
 export DATA_MODEL_VERSION="${DATA_MODEL_VERSION:-dm_v2.0}"
-export PCAP_DEDUP_WINDOW_US="${DEDUP_WINDOW_US:-0}"
+export PCAP_DEDUP_WINDOW_US="${PCAP_DEDUP_WINDOW_US:-${DEDUP_WINDOW_US:-0}}"
 
 # RUN_MODE: full | smoke | both
 RUN_MODE="${RUN_MODE:-full}"
@@ -18,6 +19,39 @@ FORCE_APPEND="${FORCE_APPEND:-0}"
 if [[ ! -x "$PYTHON_BIN" ]]; then
   PYTHON_BIN="python3"
 fi
+
+format_duration() {
+  local s="$1"
+  printf "%02d:%02d:%02d" "$((s / 3600))" "$(((s % 3600) / 60))" "$((s % 60))"
+}
+
+run_day() {
+  local day="$1"
+  local mode="$2"
+  shift 2
+  local extra_args=("$@")
+
+  local ts_tag log_file start_ts end_ts elapsed rc
+  ts_tag="$(date +%Y%m%d_%H%M%S)"
+  mkdir -p "$LOG_DIR"
+  log_file="${LOG_DIR}/cic2017_${day}_${ts_tag}.log"
+
+  start_ts="$(date +%s)"
+  echo "=== [Timer] START ${day} (mode=${mode}, extra=${extra_args[*]:-none}) at $(date '+%F %T') | log=${log_file} ==="
+
+  set +e
+  "$PYTHON_BIN" -m src.processing.batch_pipeline \
+    --pcap "${PCAP_DIR}/${day}-WorkingHours.pcap" \
+    --mode "$mode" \
+    "${extra_args[@]}" 2>&1 | tee "$log_file"
+  rc="${PIPESTATUS[0]}"
+  set -e
+
+  end_ts="$(date +%s)"
+  elapsed=$((end_ts - start_ts))
+  echo "=== [Timer] END ${day} | rc=${rc} | elapsed=$(format_duration "$elapsed") (${elapsed}s) ==="
+  return "$rc"
+}
 
 run_smoke_test() {
   echo "=== [Smoke Test] Kiểm tra zeek_filter.zeek trên các tệp .pcap mẫu ==="
@@ -96,16 +130,14 @@ if [[ "$RUN_MODE" == "both" ]]; then
   run_smoke_test
 fi
 
-echo "=== Cấu hình chạy: DATA_MODEL_VERSION=${DATA_MODEL_VERSION}, PCAP_DEDUP_WINDOW_US=${PCAP_DEDUP_WINDOW_US} ==="
+PIPELINE_START="$(date +%s)"
+echo "=== Cấu hình chạy: DATA_MODEL_VERSION=${DATA_MODEL_VERSION}, PCAP_DEDUP_WINDOW_US=${PCAP_DEDUP_WINDOW_US}, SPARK_DRIVER_MEMORY=${SPARK_DRIVER_MEMORY:-4g} ==="
 
 # 0. Đảm bảo hạ tầng Docker đang hoạt động
 docker compose -f deploy/docker-compose.yml up -d
 
 # 1. File đầu tiên (Monday): overwrite để khởi tạo lại schema mới
-"$PYTHON_BIN" -m src.processing.batch_pipeline \
-  --pcap "${PCAP_DIR}/Monday-WorkingHours.pcap" \
-  --mode overwrite \
-  --force
+run_day "Monday" "overwrite" --force
 
 # 2. 3 ngày tiếp theo (Tuesday, Wednesday, Thursday): append nối tiếp dữ liệu
 extra_flags=()
@@ -114,16 +146,12 @@ if [[ "$FORCE_APPEND" == "1" ]]; then
 fi
 
 for day in Tuesday Wednesday Thursday; do
-  "$PYTHON_BIN" -m src.processing.batch_pipeline \
-    --pcap "${PCAP_DIR}/${day}-WorkingHours.pcap" \
-    --mode append \
-    "${extra_flags[@]}"
+  run_day "$day" "append" "${extra_flags[@]}"
 done
 
 # 3. File cuối cùng (Friday): append + nén gộp file nhỏ (compaction) + kiểm tra metadata
-"$PYTHON_BIN" -m src.processing.batch_pipeline \
-  --pcap "${PCAP_DIR}/Friday-WorkingHours.pcap" \
-  --mode append \
-  "${extra_flags[@]}" \
-  --maintain \
-  --inspect-metadata
+run_day "Friday" "append" "${extra_flags[@]}" --maintain --inspect-metadata
+
+PIPELINE_END="$(date +%s)"
+TOTAL_ELAPSED=$((PIPELINE_END - PIPELINE_START))
+echo "=== [Timer] TOTAL 5-day pipeline elapsed=$(format_duration "$TOTAL_ELAPSED") (${TOTAL_ELAPSED}s) ==="

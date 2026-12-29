@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 from dotenv import load_dotenv
+from pyspark import StorageLevel
 from pyspark.sql import DataFrame, SparkSession, functions as F
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -32,15 +33,6 @@ def _str_to_bool(val: Optional[str], default: bool = True) -> bool:
 
 
 class MedallionStorageManager:
-    """
-    Quản lý lưu trữ Medallion (Local + Apache Iceberg) với đầy đủ quản trị metadata:
-    - Tự động tiến hóa Schema (ALTER TABLE ADD COLUMNS) có ghi nhật ký
-    - Áp dụng Write Sort Order tối ưu thống kê cột min/max trong manifest
-    - Gắn Table Properties & Lineage Tags (batch_id, pipeline_version, layer, retention)
-    - Hợp nhất khóa chiều Dimension không mất dữ liệu lịch sử
-    - Chống trùng lặp phân vùng Fact/Silver khi chạy lại với --force
-    """
-
     def __init__(
         self,
         spark: SparkSession,
@@ -79,7 +71,7 @@ class MedallionStorageManager:
         self.catalog = catalog_name
         self.batch_id = batch_id or "manual_run"
         self.pipeline_version = pipeline_version or os.getenv("PIPELINE_VERSION", "v1.0.0")
-        self.data_model_version = os.getenv("DATA_MODEL_VERSION", "dm_v1.0")
+        self.data_model_version = os.getenv("DATA_MODEL_VERSION", "dm_v2.0")
         self.governance_owner = os.getenv("GOVERNANCE_OWNER", "dminh14")
         self.governance_domain = os.getenv("GOVERNANCE_DOMAIN", "network_intrusion_detection")
         self.retain_snapshots = os.getenv("ICEBERG_RETAIN_SNAPSHOTS", "5")
@@ -90,7 +82,6 @@ class MedallionStorageManager:
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {self.catalog}.gold")
 
     def _build_governance_properties(self, namespace: str) -> Dict[str, str]:
-        """Tạo tập thuộc tính kỹ thuật & quản trị (TBLPROPERTIES) cho bảng Iceberg."""
         max_age_ms = self.max_snapshot_age_hours * 3600 * 1000
         return {
             "format-version": "2",
@@ -113,7 +104,6 @@ class MedallionStorageManager:
         }
 
     def _apply_table_governance(self, full_table: str, namespace: str, table_name: str, df_cols: List[str]) -> None:
-        """Đồng bộ TBLPROPERTIES và Write Sort Order trên bảng Iceberg."""
         props = self._build_governance_properties(namespace)
         props_sql = ", ".join(f"'{k}' = '{v}'" for k, v in props.items())
         self.spark.sql(f"ALTER TABLE {full_table} SET TBLPROPERTIES ({props_sql})")
@@ -125,7 +115,6 @@ class MedallionStorageManager:
             self.spark.sql(f"ALTER TABLE {full_table} WRITE ORDERED BY {order_expr}")
 
     def _sync_iceberg_schema(self, full_table: str, df: DataFrame) -> None:
-        """Tự động bổ sung cột mới vào bảng Iceberg hiện có và ghi log tiến hóa schema."""
         existing_cols = {f.name for f in self.spark.table(full_table).schema.fields}
         missing_cols = [
             f"{field.name} {field.dataType.simpleString()}"
@@ -178,8 +167,7 @@ class MedallionStorageManager:
 
         table_key = f"{namespace}.{table_name}"
         sort_cols = [c for c in TABLE_SORT_ORDERS.get(table_key, []) if c in df.columns]
-        # Coalesce trước khi sortWithinPartitions để giữ nguyên thứ tự sắp xếp và tận dụng 2 nhân CPU
-        target_parts = 1 if table_name.startswith("dim_") else 2
+        target_parts = 1 if table_name.startswith("dim_") else 4
         df_to_write = (
             df.coalesce(target_parts).sortWithinPartitions(*sort_cols)
             if sort_cols
@@ -267,7 +255,7 @@ class MedallionStorageManager:
                 df_merged = (
                     df_existing.unionByName(df_dim, allowMissingColumns=True)
                     .dropDuplicates(pk_cols)
-                    .cache()
+                    .persist(StorageLevel.MEMORY_AND_DISK)
                 )
                 _ = df_merged.count()
                 try:

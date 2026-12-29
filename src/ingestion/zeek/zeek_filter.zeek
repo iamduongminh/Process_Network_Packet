@@ -175,7 +175,8 @@ function update_tracker(tr: FlowTracker, pkt_ts: time, pkt_len: count)
         tr$iat_mean += delta_iat / tr$iat_count;
         tr$iat_m2 += delta_iat * (iat - tr$iat_mean);
     }
-    tr$last_ts = pkt_ts;
+    if ( tr$pkt_count == 1 || pkt_ts > tr$last_ts )
+        tr$last_ts = pkt_ts;
 }
 
 event new_packet(c: connection, p: pkt_hdr)

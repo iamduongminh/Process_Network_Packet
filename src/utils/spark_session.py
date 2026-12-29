@@ -40,13 +40,21 @@ def get_spark_session(app_name: str = "NIDS_Batch_Pipeline") -> SparkSession:
         "com.amazonaws:aws-java-sdk-bundle:1.12.262",
     ]
 
+    driver_memory = os.getenv("SPARK_DRIVER_MEMORY", "4g")
+    shuffle_partitions = os.getenv("SPARK_SHUFFLE_PARTITIONS", "8")
+    spark_local_dir = os.getenv("SPARK_LOCAL_DIR", "/tmp/spark-temp")
+
     return (
         SparkSession.builder
         .appName(app_name)
         .master("local[2]")
-        .config("spark.driver.memory", "2g")
-        .config("spark.sql.shuffle.partitions", "4")  # Tối ưu cho local[2], tránh mặc định 200 partitions
+        .config("spark.driver.memory", driver_memory)
+        .config("spark.sql.shuffle.partitions", shuffle_partitions)
         .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.local.dir", spark_local_dir)
+        .config("spark.memory.fraction", "0.6")
+        .config("spark.memory.storageFraction", "0.25")
+        .config("spark.sql.adaptive.enabled", "true")
         .config("spark.jars.packages", ",".join(packages))
         # Kích hoạt Iceberg SQL Extensions
         .config(
@@ -74,10 +82,10 @@ def get_spark_session(app_name: str = "NIDS_Batch_Pipeline") -> SparkSession:
         .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
         .config("spark.hadoop.fs.s3a.fast.upload", "true")
         .config("spark.hadoop.fs.s3a.fast.upload.buffer", "bytebuffer")
-        .config("spark.hadoop.fs.s3a.multipart.size", "67108864")          # 64MB mỗi chunk
-        .config("spark.hadoop.fs.s3a.connection.maximum", "64")            # Tăng pool kết nối HTTP
-        .config("spark.hadoop.fs.s3a.threads.max", "16")                   # Tăng luồng đọc/ghi S3A
-        .config("spark.hadoop.fs.s3a.change.detection.mode", "none")       # Tắt kiểm tra ETag thừa trên local
-        .config("spark.hadoop.fs.s3a.impl.disable.cache", "false")         # Tái sử dụng S3AFileSystem client
+        .config("spark.hadoop.fs.s3a.multipart.size", "67108864")
+        .config("spark.hadoop.fs.s3a.connection.maximum", "64")
+        .config("spark.hadoop.fs.s3a.threads.max", "16")
+        .config("spark.hadoop.fs.s3a.change.detection.mode", "none")
+        .config("spark.hadoop.fs.s3a.impl.disable.cache", "false")
         .getOrCreate()
     )

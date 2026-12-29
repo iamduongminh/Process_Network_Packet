@@ -495,7 +495,7 @@ class BronzeGovernanceManager:
             raise ValueError(f"[Bronze Quarantine] Batch {batch_id} rejected: {err_msg} (Moved to {quarantine_uri})")
 
         base_prefix = f"{self.bronze_prefix}/zeek/{hive_partition}/{pcap_stem}"
-        target_prefix = f"{base_prefix}__{batch_id[:8]}" if self._prefix_exists(base_prefix) else base_prefix
+        target_prefix = f"{base_prefix}__{batch_id[:8]}" if self._prefix_exists(f"{base_prefix}/") else base_prefix
 
         s3_metadata = {
             "batch-id": batch_id,
