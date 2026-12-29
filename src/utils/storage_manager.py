@@ -192,10 +192,10 @@ class MedallionStorageManager:
         else:
             self._sync_iceberg_schema(full_table, df_to_write)
             self._apply_table_governance(full_table, namespace, table_name, df.columns)
-            if replace_partition and "capture_source" in df.columns:
-                safe_stem = self.pcap_stem.replace("'", "''")
-                self.spark.sql(f"DELETE FROM {full_table} WHERE capture_source = '{safe_stem}'")
-            writer.append()
+            if replace_partition and partition_cols:
+                writer.overwritePartitions()
+            else:
+                writer.append()
 
         print(f"  [Lakehouse -> Iceberg] Committed ({write_mode}): {full_table}")
 
@@ -252,8 +252,9 @@ class MedallionStorageManager:
                 self._sync_iceberg_schema(full_table, df_dim)
                 pk_cols = DIM_PRIMARY_KEYS[name]
                 df_existing = self.spark.table(full_table)
+                # Ưu tiên bản ghi mới (df_dim) trước df_existing khi khử trùng khóa chính
                 df_merged = (
-                    df_existing.unionByName(df_dim, allowMissingColumns=True)
+                    df_dim.unionByName(df_existing, allowMissingColumns=True)
                     .dropDuplicates(pk_cols)
                     .persist(StorageLevel.MEMORY_AND_DISK)
                 )

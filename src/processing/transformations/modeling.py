@@ -20,7 +20,7 @@ FACT_FLOWS_COLUMNS = [
     "conn_state",
     "flow_size_category",
     "traffic_direction",
-    # 3. L3/L4 Network Measures (21 cột — IP bytes = KPI chính; zeek_total_bytes = đối chiếu seq)
+    # 3. L3/L4 Network Measures (21 cột)
     "duration",
     "obs_duration",
     "orig_ip_bytes",
@@ -129,7 +129,7 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
         .withColumn("hour_bucket", F.format_string("%02d:00 - %02d:59", F.hour("time_key"), F.hour("time_key")))
     )
 
-    # 2. dim_host (Role-Playing Dimension cho cả orig_h và resp_h)
+    # 2. dim_host
     hosts_union = (
         df_silver.select(F.coalesce(F.col("orig_h"), F.lit("UNKNOWN")).alias("ip_address"))
         .union(df_silver.select(F.coalesce(F.col("resp_h"), F.lit("UNKNOWN")).alias("ip_address")))
@@ -159,11 +159,12 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
         )
     )
 
-    # 3. dim_port (Role-Playing Dimension cho cả orig_p và resp_p)
+    # 3. dim_port (chuẩn hóa proto trước khi phân loại)
+    proto_norm = F.lower(F.trim(F.col("proto")))
     ports_union = (
-        df_silver.select(F.coalesce(F.col("orig_p"), F.lit(-1)).alias("port"), "proto")
-        .union(df_silver.select(F.coalesce(F.col("resp_p"), F.lit(-1)).alias("port"), "proto"))
-        .filter(F.col("proto").isNotNull())
+        df_silver.select(F.coalesce(F.col("orig_p"), F.lit(-1)).alias("port"), proto_norm.alias("proto"))
+        .union(df_silver.select(F.coalesce(F.col("resp_p"), F.lit(-1)).alias("port"), proto_norm.alias("proto")))
+        .filter(F.col("proto").isNotNull() & (F.col("proto") != ""))
         .distinct()
     )
     dim_port = (
@@ -237,14 +238,11 @@ def build_dimensions(df_silver: DataFrame) -> dict[str, DataFrame]:
 
 
 def build_fact_flows(df_silver: DataFrame) -> DataFrame:
-    """
-    Xây dựng bảng Fact trung tâm duy nhất (gold.fact_flows) dùng total_ip_bytes làm KPI lưu lượng chính,
-    giữ nguyên 1 trường is_conn_failed, đổi total_bytes cũ thành zeek_total_bytes để đối chiếu sai lệch seq.
-    """
     orig_ip_clean = F.coalesce(F.col("orig_h"), F.lit("UNKNOWN"))
     resp_ip_clean = F.coalesce(F.col("resp_h"), F.lit("UNKNOWN"))
     orig_p_clean = F.coalesce(F.col("orig_p"), F.lit(-1))
     resp_p_clean = F.coalesce(F.col("resp_p"), F.lit(-1))
+    proto_clean = F.lower(F.trim(F.col("proto")))
 
     local_scope_regex = f"({PRIVATE_IP_REGEX}|{LOOPBACK_IP_REGEX}|{MULTICAST_IP_REGEX}|{LOCAL_LINK_UNSPEC_REGEX})"
     orig_is_local = orig_ip_clean.rlike(local_scope_regex)
@@ -255,8 +253,8 @@ def build_fact_flows(df_silver: DataFrame) -> DataFrame:
         .withColumn("orig_h", orig_ip_clean)
         .withColumn("resp_h", resp_ip_clean)
         .withColumn("time_key", F.date_trunc("minute", F.col("event_time")))
-        .withColumn("orig_port_proto_key", F.concat_ws("_", orig_p_clean, F.col("proto")))
-        .withColumn("resp_port_proto_key", F.concat_ws("_", resp_p_clean, F.col("proto")))
+        .withColumn("orig_port_proto_key", F.concat_ws("_", orig_p_clean, proto_clean))
+        .withColumn("resp_port_proto_key", F.concat_ws("_", resp_p_clean, proto_clean))
         .withColumn("protocol_key", F.concat_ws("_", F.col("proto"), F.col("service")))
         .withColumn("total_ip_bytes", F.coalesce(F.col("orig_ip_bytes"), F.lit(0)) + F.coalesce(F.col("resp_ip_bytes"), F.lit(0)))
         .withColumn("zeek_total_bytes", F.coalesce(F.col("orig_bytes"), F.lit(0)) + F.coalesce(F.col("resp_bytes"), F.lit(0)))

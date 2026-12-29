@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 
 # Tìm đường dẫn tới deploy/.env tính từ thư mục gốc dự án
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / "deploy" / ".env", override=True)
+load_dotenv(PROJECT_ROOT / "deploy" / ".env", override=False)
 
 # Cập nhật PATH theo JAVA_HOME vừa nạp từ deploy/.env
 if os.getenv("JAVA_HOME"):
@@ -56,12 +56,10 @@ def get_spark_session(app_name: str = "NIDS_Batch_Pipeline") -> SparkSession:
         .config("spark.memory.storageFraction", "0.25")
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.jars.packages", ",".join(packages))
-        # Kích hoạt Iceberg SQL Extensions
         .config(
             "spark.sql.extensions",
             "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         )
-        # Khai báo Iceberg REST Catalog & S3FileIO (AWS SDK v2)
         .config("spark.sql.catalog.iceberg", "org.apache.iceberg.spark.SparkCatalog")
         .config("spark.sql.catalog.iceberg.type", "rest")
         .config("spark.sql.catalog.iceberg.uri", CATALOG_URI)
@@ -72,13 +70,11 @@ def get_spark_session(app_name: str = "NIDS_Batch_Pipeline") -> SparkSession:
         .config("spark.sql.catalog.iceberg.s3.access-key-id", MINIO_USER)
         .config("spark.sql.catalog.iceberg.s3.secret-access-key", MINIO_PASSWORD)
         .config("spark.sql.catalog.iceberg.client.region", MINIO_REGION)
-        # Cấu hình Hadoop S3A (AWS SDK v1) & ánh xạ scheme s3:// cho thủ tục bảo trì Iceberg
         .config("spark.hadoop.fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT)
         .config("spark.hadoop.fs.s3a.access.key", MINIO_USER)
         .config("spark.hadoop.fs.s3a.secret.key", MINIO_PASSWORD)
-        .config("spark.hadoop.fs.s3a.path.style.access", "true")
-        .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+        .config("spark.hadoop.fs.s3a.path-style-access", "true")
         .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
         .config("spark.hadoop.fs.s3a.fast.upload", "true")
         .config("spark.hadoop.fs.s3a.fast.upload.buffer", "bytebuffer")
