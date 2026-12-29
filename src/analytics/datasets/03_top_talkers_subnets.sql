@@ -3,8 +3,9 @@ WITH pair_agg AS (
         f.resp_h,
         f.traffic_direction,
         COUNT(*) AS connection_count,
-        SUM(f.orig_bytes) AS total_sent_bytes,
-        SUM(f.resp_bytes) AS total_recv_bytes,
+        SUM(f.total_ip_bytes) AS total_ip_bytes,
+        SUM(f.orig_ip_bytes) AS total_sent_bytes,
+        SUM(f.resp_ip_bytes) AS total_recv_bytes,
         SUM(
             CASE
                 WHEN (
@@ -32,7 +33,8 @@ WITH pair_agg AS (
 )
 SELECT orig_h,
     CASE
-        WHEN orig_h IS NULL THEN 'unknown'
+        WHEN orig_h IS NULL
+        OR orig_h = 'UNKNOWN' THEN 'unknown'
         WHEN strpos(orig_h, ':') > 0 THEN 'ipv6'
         ELSE concat(
             split_part(orig_h, '.', 1),
@@ -45,7 +47,8 @@ SELECT orig_h,
     END AS orig_subnet,
     resp_h,
     CASE
-        WHEN resp_h IS NULL THEN 'unknown'
+        WHEN resp_h IS NULL
+        OR resp_h = 'UNKNOWN' THEN 'unknown'
         WHEN strpos(resp_h, ':') > 0 THEN 'ipv6'
         ELSE concat(
             split_part(resp_h, '.', 1),
@@ -58,6 +61,7 @@ SELECT orig_h,
     END AS resp_subnet,
     traffic_direction,
     connection_count,
+    total_ip_bytes,
     total_sent_bytes,
     total_recv_bytes,
     anomaly_flows

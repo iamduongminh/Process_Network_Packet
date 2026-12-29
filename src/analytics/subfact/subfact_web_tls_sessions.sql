@@ -3,13 +3,7 @@ SELECT f.time_key AS minute_ts,
     f.traffic_direction,
     f.orig_h AS client_ip,
     f.resp_h AS server_ip,
-    COALESCE(
-        NULLIF(p.service, ''),
-        CASE
-            WHEN COALESCE(p.is_encrypted, false) THEN 'tls/ssl'
-            ELSE 'unknown'
-        END
-    ) AS service,
+    p.service,
     p.is_encrypted,
     COUNT(*) AS web_tls_flows,
     SUM(f.http_req_count) AS total_http_requests,
@@ -19,7 +13,10 @@ SELECT f.time_key AS minute_ts,
     SUM(f.is_ssl_cert_invalid) AS invalid_cert_flows,
     SUM(
         CASE
-            WHEN p.is_encrypted
+            WHEN regexp_like(
+                lower(coalesce(p.service, '')),
+                '(^|,)(ssl|tls|quic)(,|$)'
+            )
             AND f.ssl_has_sni = 0 THEN 1
             ELSE 0
         END
@@ -32,11 +29,14 @@ WHERE f.http_req_count > 0
     OR f.is_obsolete_tls > 0
     OR f.ssl_has_sni > 0
     OR f.is_ssl_cert_invalid > 0
-    OR COALESCE(p.is_encrypted, false)
+    OR regexp_like(
+        lower(coalesce(p.service, '')),
+        '(^|,)(http|ssl|tls|quic)(,|$)'
+    )
 GROUP BY 1,
     2,
     3,
     4,
     5,
     6,
-    7;
+    7

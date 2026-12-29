@@ -1,7 +1,7 @@
 -- Phân bổ lưu lượng theo giao thức tầng vận chuyển và dịch vụ ứng dụng L7
 SELECT COALESCE(pr.proto, 'unknown') AS proto,
     COALESCE(
-        NULLIF(pr.service, ''),
+        NULLIF(NULLIF(lower(trim(pr.service)), ''), 'unknown'),
         rp.common_service,
         'Unknown'
     ) AS effective_service,
@@ -36,4 +36,4 @@ FROM iceberg.gold.fact_flows f
 GROUP BY 1,
     2,
     3,
-    4;
+    4

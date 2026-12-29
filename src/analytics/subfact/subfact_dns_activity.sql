@@ -1,6 +1,15 @@
 SELECT f.time_key AS minute_ts,
     f.capture_source,
     regexp_replace(f.capture_source, '-WorkingHours$', '') AS capture_day,
+    CASE
+        regexp_replace(f.capture_source, '-WorkingHours$', '')
+        WHEN 'Monday' THEN 1
+        WHEN 'Tuesday' THEN 2
+        WHEN 'Wednesday' THEN 3
+        WHEN 'Thursday' THEN 4
+        WHEN 'Friday' THEN 5
+        ELSE 99
+    END AS capture_day_order,
     f.traffic_direction,
     f.orig_h AS client_ip,
     f.resp_h AS dns_server_ip,
@@ -17,4 +26,5 @@ GROUP BY 1,
     3,
     4,
     5,
-    6
+    6,
+    7
