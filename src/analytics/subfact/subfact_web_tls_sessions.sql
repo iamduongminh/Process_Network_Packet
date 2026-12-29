@@ -3,7 +3,13 @@ SELECT f.time_key AS minute_ts,
     f.traffic_direction,
     f.orig_h AS client_ip,
     f.resp_h AS server_ip,
-    p.service,
+    COALESCE(
+        NULLIF(p.service, ''),
+        CASE
+            WHEN COALESCE(p.is_encrypted, false) THEN 'tls/ssl'
+            ELSE 'unknown'
+        END
+    ) AS service,
     p.is_encrypted,
     COUNT(*) AS web_tls_flows,
     SUM(f.http_req_count) AS total_http_requests,
@@ -18,7 +24,7 @@ SELECT f.time_key AS minute_ts,
             ELSE 0
         END
     ) AS tls_missing_sni_flows,
-    SUM(f.total_bytes) AS web_tls_bytes
+    SUM(f.total_ip_bytes) AS web_tls_bytes
 FROM iceberg.gold.fact_flows f
     LEFT JOIN iceberg.gold.dim_protocol p ON f.protocol_key = p.protocol_key
 WHERE f.http_req_count > 0
@@ -33,4 +39,4 @@ GROUP BY 1,
     4,
     5,
     6,
-    7
+    7;

@@ -4,7 +4,7 @@ SELECT date_trunc('minute', f.event_time) AS minute_ts,
     COALESCE(pr.proto, 'unknown') AS proto,
     COUNT(*) AS total_flows,
     SUM(f.total_pkts) AS total_packets,
-    SUM(f.total_bytes) AS total_bytes,
+    SUM(f.total_ip_bytes) AS total_ip_bytes,
     SUM(f.missed_bytes) AS total_missed_bytes,
     SUM(
         CASE
@@ -36,4 +36,4 @@ FROM iceberg.gold.fact_flows f
     LEFT JOIN iceberg.gold.dim_protocol pr ON f.protocol_key = pr.protocol_key
 GROUP BY 1,
     2,
-    3
+    3;

@@ -8,7 +8,7 @@ SELECT COALESCE(pr.proto, 'unknown') AS proto,
     rp.port AS resp_port,
     f.traffic_direction,
     COUNT(*) AS flow_count,
-    SUM(f.total_bytes) AS total_bytes,
+    SUM(f.total_ip_bytes) AS total_ip_bytes,
     ROUND(AVG(f.duration), 4) AS avg_duration_sec,
     SUM(
         CASE
@@ -36,4 +36,4 @@ FROM iceberg.gold.fact_flows f
 GROUP BY 1,
     2,
     3,
-    4
+    4;
