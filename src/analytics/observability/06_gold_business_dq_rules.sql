@@ -1,6 +1,4 @@
--- Kiểm tra khóa ngoại, tính nhất quán số học và quy tắc phân loại nghiệp vụ trên Gold
 SELECT COUNT(*) AS total_fact_rows,
-    -- 1. Kiểm tra toàn vẹn khóa ngoại (Orphan Foreign Keys -> phải bằng 0)
     SUM(
         CASE
             WHEN p.protocol_key IS NULL THEN 1
@@ -37,13 +35,16 @@ SELECT COUNT(*) AS total_fact_rows,
             ELSE 0
         END
     ) AS orphan_time_fk_cnt,
-    -- 2. Kiểm tra tính nhất quán số học các chỉ số L4 (phải bằng 0)
     SUM(
         CASE
-            WHEN (f.orig_bytes + f.resp_bytes) < 0 THEN 1
+            WHEN (f.orig_bytes + f.resp_bytes) < 0
+            OR f.total_ip_bytes < 0
+            OR f.total_ip_bytes <> (
+                COALESCE(f.orig_ip_bytes, 0) + COALESCE(f.resp_ip_bytes, 0)
+            ) THEN 1
             ELSE 0
         END
-    ) AS negative_l4_bytes_cnt,
+    ) AS negative_bytes_cnt,
     SUM(
         CASE
             WHEN f.total_pkts <> (f.orig_pkts + f.resp_pkts) THEN 1
@@ -54,11 +55,12 @@ SELECT COUNT(*) AS total_fact_rows,
         CASE
             WHEN f.duration < 0
             OR f.orig_bytes < 0
-            OR f.resp_bytes < 0 THEN 1
+            OR f.resp_bytes < 0
+            OR f.orig_ip_bytes < 0
+            OR f.resp_ip_bytes < 0 THEN 1
             ELSE 0
         END
     ) AS negative_metric_cnt,
-    -- 3. Kiểm tra quy tắc phân loại nghiệp vụ trong modeling.py (phải bằng 0)
     SUM(
         CASE
             WHEN dp_resp.proto IN ('icmp', 'icmpv6')
@@ -68,7 +70,7 @@ SELECT COUNT(*) AS total_fact_rows,
     ) AS icmp_misclassified_service_cnt,
     SUM(
         CASE
-            WHEN f.traffic_direction = 'external'
+            WHEN f.traffic_direction <> 'local'
             AND (
                 f.orig_h LIKE 'fe80:%'
                 OR f.orig_h LIKE 'ff%'
@@ -86,4 +88,4 @@ FROM iceberg.gold.fact_flows f
     LEFT JOIN iceberg.gold.dim_port dp_resp ON f.resp_port_proto_key = dp_resp.port_proto_key
     LEFT JOIN iceberg.gold.dim_host dh_orig ON f.orig_h = dh_orig.ip_address
     LEFT JOIN iceberg.gold.dim_host dh_resp ON f.resp_h = dh_resp.ip_address
-    LEFT JOIN iceberg.gold.dim_time dt ON f.time_key = dt.time_key;
+    LEFT JOIN iceberg.gold.dim_time dt ON f.time_key = dt.time_key
